@@ -1,0 +1,12 @@
+# Vendored SDK (huge, not part of this project's source)
+slamware_sdk_windows_vs19/
+
+# Reverse-engineering artifacts / captures (large binaries)
+maps/
+
+# Python
+__pycache__/
+*.pyc
+
+# Logs
+*.log

@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(& \"C:\\\\Program Files\\\\Wireshark\\\\tshark.exe\" -D 2>&1)",
+      "PowerShell(pip install *)",
+      "PowerShell(Get-Process *)",
+      "PowerShell(Receive-Job *)",
+      "PowerShell(Get-ChildItem -Path . -Recurse -Depth 3 -Exclude \"slamware_sdk_windows_vs19\",\"__pycache__\" -Directory | Where-Object {$_.FullName -notmatch \"slamware_sdk_windows_vs19\"} | Select-Object FullName)",
+      "PowerShell(git *)",
+      "PowerShell(winget install *)"
+    ]
+  }
+}
