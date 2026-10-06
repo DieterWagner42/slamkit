@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mähplaner</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <header>
+      <h1>Mähplaner</h1>
+      <span id="dirty" class="dirty" hidden>● ungespeichert</span>
+    </header>
+
+    <section>
+      <h2>Projekt</h2>
+      <div class="row">
+        <input id="projName" placeholder="Projektname" list="projList">
+        <datalist id="projList"></datalist>
+      </div>
+      <div class="row btns">
+        <button id="btnSave" title="Strg+S">Speichern</button>
+        <button id="btnLoad">Laden</button>
+        <button id="btnNew">Neu</button>
+        <button id="btnDelProj" class="danger">Löschen</button>
+      </div>
+      <div class="row btns">
+        <button id="btnExport">Exportieren…</button>
+        <button id="btnImport">Importieren…</button>
+        <button id="btnSample">Beispiel</button>
+        <input id="fileImport" type="file" accept=".json,application/json" hidden>
+      </div>
+    </section>
+
+    <section>
+      <h2>Flächen &amp; Wege <small>(Reihenfolge = Mähreihenfolge)</small></h2>
+      <ul id="itemList" class="items"></ul>
+      <div class="row btns"><button id="btnOrder" title="Kürzeste Abfolge ab der Station über Wege und angrenzende Flächen">Reihenfolge optimieren</button></div>
+      <div class="row"><label>Station</label><span class="small">Ausfahrrichtung</span>
+        <input id="dockYaw" type="number" step="5" title="Richtung, in die der Roboter die Station verlässt (0° = +x)"><span class="unit">°</span></div>
+      <div class="row small">Station verschieben: das orange Quadrat auf der Karte ziehen. Drehen: den Kreis an der Pfeilspitze ziehen.</div>
+      <div id="selBox" hidden>
+        <div class="row"><label>Name</label><input id="selName"></div>
+        <div class="row" id="selAngleRow"><label>Bahnwinkel °</label><input id="selAngle" type="number" step="1" placeholder="automatisch"></div>
+        <div class="row" id="selSchedRow"><label>Mähen</label><select id="selSched">
+          <option value="weekly">jede Woche</option><option value="monthly">optional (seltener, siehe Zeitplan)</option></select></div>
+        <div class="row" id="selStripRow"><label></label><label class="check" title="Für schmale Rasenstreifen: keine Randrunde, Bahnen bis an den Rand, Wenden an den Enden auf der Stelle. Richtung: Bahnwinkel, leer = Längsachse">
+          <input id="selStrip" type="checkbox"> Nur längs mähen (Streifen)</label></div>
+        <div class="row"><label>Vereinfachen</label><input id="simpTol" type="number" value="0.05" step="0.01" min="0.005"><span class="unit">m</span><button id="btnSimplify">Anwenden</button></div>
+        <div class="row small" id="selInfo"></div>
+        <div class="row btns"><button id="btnDelSel" class="danger">Element löschen</button></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Einstellungen</h2>
+      <div class="grid">
+        <label>Schnittbreite</label><input data-set="cut_width" type="number" step="0.01" min="0.05"><span class="unit">m</span>
+        <label>Überlappung</label><input data-set="overlap_pct" type="number" step="1" min="0" max="90" title="Anteil der Schnittbreite, um den sich Nachbarbahnen überdecken"><span class="unit">%</span>
+        <label>Wenderadius</label><input data-set="turn_radius" type="number" step="0.05" min="0.05"><span class="unit">m</span>
+        <label>Randrunden</label><input data-set="headland_laps" type="number" step="1" min="1"><span class="unit"></span>
+        <label>Abrunden bis</label><input data-set="fillet_max_deg" type="number" step="5" min="0" max="90"><span class="unit">°</span>
+        <label>Streifen bis</label><input data-set="strip_width" type="number" step="0.1" min="0" title="Schmalere, lange Abschnitte einer Fläche werden immer der Länge nach gemäht (0 = aus)"><span class="unit">m</span>
+        <label>Randglättung</label><input data-set="smooth_tol" type="number" step="0.01" min="0"><span class="unit">m</span>
+        <label class="grp">Fahrt</label><span></span><span></span>
+        <label>Tempo mähen</label><input data-set="speed_mow" type="number" step="0.05" min="0.05"><span class="unit">m/s</span>
+        <label>Tempo fahren</label><input data-set="speed_travel" type="number" step="0.05" min="0.05"><span class="unit">m/s</span>
+      </div>
+    </section>
+
+    <section>
+      <h2>Zeitplan <small>(führt der Roboter aus)</small></h2>
+      <table class="sched">
+        <tr><th>Plan</th><th>Mähen alle</th><th>Uhrzeit</th><th>Richtung alle</th></tr>
+        <tr><td>Regelmäßig (A/B)</td>
+          <td><input data-set="mow_every_days" type="number" step="1" min="1" max="60"> Tage</td>
+          <td><input data-set="mow_time" type="time" step="300" title="Startzeit"></td>
+          <td><input data-set="turn_every_days" type="number" step="1" min="1" max="120" title="Wechsel zwischen A und B (90° gedreht)"> Tage</td></tr>
+        <tr><td>Optional</td>
+          <td><input data-set="optional_every_days" type="number" step="1" min="1" max="365"> Tage</td>
+          <td><input data-set="optional_time" type="time" step="300" title="Startzeit; läuft noch ein Plan, danach"></td>
+          <td><input data-set="optional_turn_every_days" type="number" step="1" min="1" max="730" title="Wechsel zwischen Optional A und B (90° gedreht)"> Tage</td></tr>
+      </table>
+      <div class="row small">Richtung = Wechsel zwischen A und B (90°); gleicher Wert wie „Mähen“ = bei jedem Lauf. Fallen beide Pläne auf einen Tag und läuft noch einer, startet der zweite danach. Welche Flächen optional sind, legst du bei der Fläche fest („Mähen“).</div>
+    </section>
+
+    <section>
+      <h2>Planung</h2>
+      <div class="row btns">
+        <button id="btnPlan" class="primary" title="Strg+Enter">Pfade planen</button>
+        <button id="btnExportPlan">Pläne exportieren…</button>
+      </div>
+      <div class="row"><label>Plan</label><div class="seg" id="varSeg"></div></div>
+      <div class="row small" id="varHint"></div>
+      <div id="planStats" class="stats"></div>
+      <div class="row"><label>Ablauf</label><input id="progress" type="range" min="0" max="0" value="0"><button id="btnPlay">▶</button></div>
+      <div class="layers">
+        <label><input type="checkbox" data-layer="swath" checked> Schnittbreite</label>
+        <label><input type="checkbox" data-layer="moves" checked> Fahrwege</label>
+        <label><input type="checkbox" data-layer="missed" checked> Ungemäht</label>
+        <label><input type="checkbox" data-layer="lanes" checked> Mähspur</label>
+      </div>
+    </section>
+
+    <section>
+      <h2>Simulation: Hindernisse</h2>
+      <div class="row"><label>Fläche</label><select id="simArea"></select></div>
+      <div class="row"><label>Radius</label><input id="obsR" type="number" value="0.4" step="0.1" min="0.05"><span class="unit">m</span></div>
+      <div class="row btns">
+        <button id="btnSim">Simulieren</button>
+        <button id="btnObsClear">Hindernisse löschen</button>
+      </div>
+      <div id="simStats" class="stats"></div>
+    </section>
+
+    <section>
+      <h2>Roboter</h2>
+      <div class="row"><label>Adresse</label><input id="robHost" value="127.0.0.1"><input id="robPort" type="number" value="4500" class="port"></div>
+      <div class="row btns">
+        <button id="btnRobGet">Bereiche holen</button>
+        <button id="btnRobSend">Pläne senden (A+B)</button>
+      </div>
+      <div class="row small">Bereiche holen ersetzt Flächen und Wege des Projekts (Rückgängig mit Strg+Z).</div>
+    </section>
+  </aside>
+
+  <main>
+    <div id="toolbar">
+      <button data-mode="view" title="Ansehen / verschieben (V)">✋ Ansehen</button>
+      <button data-mode="edit" title="Punkte verschieben, einfügen, löschen (E)">✎ Bearbeiten</button>
+      <button data-mode="area" title="Neue Mähfläche (F)">▱ Fläche</button>
+      <button data-mode="hole" title="Sperrzone in einer Fläche (S)">⊘ Sperrzone</button>
+      <button data-mode="transit" title="Verbindungsweg (W)">⤳ Weg</button>
+      <button data-mode="split" title="Fläche entlang einer Linie teilen (T)">✂ Teilen</button>
+      <button data-mode="obstacle" title="Hindernis für die Simulation (H)">● Hindernis</button>
+      <button data-mode="return" title="Rückweg zur Station bei leerem Akku testen (R)">↩ Rückweg</button>
+      <span class="sep"></span>
+      <button id="btnUndo" title="Strg+Z">↶</button>
+      <button id="btnRedo" title="Strg+Y">↷</button>
+      <button id="btnFit" title="Alles zeigen (0)">⤢</button>
+    </div>
+    <div id="cvWrap"><canvas id="cv"></canvas></div>
+    <div id="status"><span id="hint"></span><span id="coords"></span></div>
+    <div id="toast" hidden></div>
+    <div id="updBanner" hidden>Neue Programmversion verfügbar. <button id="btnReload" class="primary">Jetzt neu laden</button>
+      <span class="small">Ungespeicherte Änderungen bleiben erhalten.</span></div>
+  </main>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

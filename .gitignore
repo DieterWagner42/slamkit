@@ -10,3 +10,6 @@ __pycache__/
 
 # Logs
 *.log
+
+# Mähplaner: lokale Projekte
+pathplanner/projects/

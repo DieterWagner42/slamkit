@@ -22,6 +22,8 @@ HOST = "192.168.178.105"
 PORT = 1445
 DELIMITER = b"\n\r\n\r\n"
 TIMEOUT = 60.0
+RELOC_TIMEOUT = 90.0     # s to wait for localization quality; relocalization takes ~40 s
+RELOC_QUALITY = 50
 
 RLE_S1 = 0x81
 RLE_S2 = 0x7F
@@ -227,13 +229,18 @@ def main():
     code = resp.get("result", {}).get("code", "?")
     print(f"  code={code}  {'OK' if code == 1 else 'ERROR'}  full={resp}")
 
-    # 6. Poll localization quality until stable (max 30s)
-    print("\nWaiting for localization quality >= 50 ...")
-    for _ in range(30):
+    # 6. Poll localization quality until stable (max RELOC_TIMEOUT)
+    print(f"\nWaiting for localization quality >= {RELOC_QUALITY} (max {RELOC_TIMEOUT:.0f}s) ...")
+    deadline = time.monotonic() + RELOC_TIMEOUT
+    while True:
         resp = client.call("getlocalizationquality", args=None)
         quality = resp.get("result", "?")
         print(f"  quality={quality}")
-        if isinstance(quality, (int, float)) and quality >= 50:
+        if isinstance(quality, (int, float)) and quality >= RELOC_QUALITY:
+            break
+        if time.monotonic() >= deadline:
+            print(f"  WARNING: quality did not reach {RELOC_QUALITY} within "
+                  f"{RELOC_TIMEOUT:.0f}s - poses below may be unreliable")
             break
         time.sleep(1)
 
