@@ -1,0 +1,4 @@
+# Linux-Zeilenenden für alles, was auf dem Orange Pi läuft (sonst: "python3\r: No such file")
+*.py      text eol=lf
+*.sh      text eol=lf
+*.launch  text eol=lf

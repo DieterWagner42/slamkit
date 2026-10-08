@@ -13,3 +13,6 @@ __pycache__/
 
 # Mähplaner: lokale Projekte
 pathplanner/projects/
+
+# Enthält WLAN-Zugangsdaten – nicht ins Repo
+SlamkitMower/

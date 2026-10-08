@@ -28,7 +28,7 @@ import matplotlib.patches as mpatches
 from matplotlib.animation import FuncAnimation
 from matplotlib.gridspec import GridSpec
 
-HOST = "192.168.178.105"
+HOST = "192.168.178.182"
 PORT = 1445
 DELIMITER = b"\n\r\n\r\n"
 TIMEOUT_S = 5.0
@@ -43,22 +43,21 @@ def rle_decode(b64_str: str) -> bytes:
     raw = base64.b64decode(b64_str)
     # 9-byte header: 'RLE'(3) + sentinel1(1) + sentinel2(1) + uint32 size LE(4)
     assert raw[:3] == b"RLE", f"Bad signature: {raw[:3]!r}"
-    s1 = raw[3]   # default 0x81 = 129
-    s2 = raw[4]   # default 0x7F = 127
+    s = raw[3]    # current sentinel, starts as 0x81; raw[4] (0x7F) is the alternate one
     target = struct.unpack_from("<I", raw, 5)[0]
     out = bytearray()
     i = 9
     data = raw
     while i < len(data) and len(out) < target:
         b = data[i]
-        if b == s1:                         # run: [s1][count][value]
+        if b == s:                          # [s][count][value]
             count = data[i + 1]
             value = data[i + 2]
-            out.extend(bytes([value]) * count)
             i += 3
-        elif b == s2:                       # escape: emit sentinel1 literally
-            out.append(s1)
-            i += 1
+            if count:                       # run
+                out.extend(bytes([value]) * count)
+            else:                           # count 0: value becomes the new sentinel
+                s = value
         else:
             out.append(b)
             i += 1
@@ -76,8 +75,8 @@ def decode_map(b64_str: str, dim_x: int, dim_y: int) -> np.ndarray:
     raw = np.frombuffer(rle_decode(b64_str), dtype=np.uint8)
     if len(raw) != dim_x * dim_y:
         raw = raw[: dim_x * dim_y]
-    # Network protocol sends column-major (X outer, Y inner); transpose → (dim_y, dim_x)
-    grid = raw.reshape(dim_x, dim_y).T
+    # Network protocol sends row-major (Y outer, X inner) → (dim_y, dim_x), row 0 = real_y
+    grid = raw.reshape(dim_y, dim_x)
 
     # (uint8 + 128) mod 256  →  normalise to [0,1]
     pixel = ((grid.astype(np.int32) + 128) % 256).astype(np.float32) / 255.0

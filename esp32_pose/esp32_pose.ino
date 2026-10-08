@@ -16,7 +16,7 @@
 const char* WIFI_SSID  = "Matrix";
 const char* WIFI_PASS  = "496C4747346576657271717171";
 
-const char* ROBOT_HOST = "192.168.178.105";
+const char* ROBOT_HOST = "192.168.178.182";
 const int   ROBOT_PORT = 1445;
 const int   POLL_MS    = 10;   // Abfrageintervall in ms
 

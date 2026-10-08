@@ -18,7 +18,7 @@ import math
 import random
 import sys
 
-HOST = "192.168.178.105"
+HOST = "192.168.178.182"
 PORT = 1445
 DELIMITER = b"\n\r\n\r\n"
 TIMEOUT = 60.0

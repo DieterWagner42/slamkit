@@ -22,6 +22,7 @@ const MODE_HINT = {
   return: 'Klick auf einen beliebigen Punkt = Rückweg zur Station bei leerem Akku (nur in Flächen und auf Wegen) · so rechnet ihn auch der Roboter',
   split: 'Schnittlinie quer durch die Fläche klicken – Anfang und Ende AUSSERHALB der Fläche · Doppelklick, Enter oder Rechtsklick = teilen · Esc = abbrechen',
   obstacle: 'Klick = Hindernis setzen (nur Simulation, dem Roboter vorher unbekannt) · Rechtsklick = entfernen',
+  mapedit: 'Karte bearbeiten: linke Maustaste = malen · Linie: ziehen, Umschalt = waagrecht/senkrecht/45° · P/L = Pinsel/Linie · 1/2/3 = Wand/Frei/Unbekannt · rechte Maustaste = verschieben · Strg+Z = rückgängig',
 };
 
 const S = {
@@ -359,6 +360,7 @@ function draw() {
     ctx.fillText(`${i + 1}. ${a.name || a.id}`, sx, sy); ctx.textAlign = 'left';
   });
 
+  drawSlamMap();
   drawPlan();
 
   // Verbindungswege
@@ -374,6 +376,7 @@ function draw() {
   }
 
   drawSim();
+  drawMeStroke();
 
   if (S.ret && S.mode === 'return') {                   // getesteter Rückweg
     ctx.beginPath(); pathPoly(S.ret.path, false);
@@ -389,6 +392,8 @@ function draw() {
     ctx.beginPath(); ctx.arc(x, y, o.r * S.view.scale, 0, 2 * Math.PI);
     ctx.fillStyle = 'rgba(200,40,30,.35)'; ctx.fill(); ctx.strokeStyle = '#b3261e'; ctx.lineWidth = 1.5; ctx.stroke();
   }
+
+  drawRobot();
 
   // Ladestation = Ursprung, Pfeil = Ausfahrrichtung
   {
@@ -579,6 +584,8 @@ async function splitArea(line) {
 
 // ── Maus & Tastatur ─────────────────────────────────────────────────────────
 function setMode(m) {
+  if (m === 'mapedit' && !S.mapEdit) { toast('Karte bearbeiten: rechts unter „Slamkit-Karte“ eine gesicherte Karte wählen und „Bearbeiten“', true, 5000); m = 'view'; }
+  $('btnModeMap').hidden = !S.mapEdit;
   if (S.draw && m !== S.mode) S.draw = null;
   S.mode = m;
   for (const b of document.querySelectorAll('#toolbar [data-mode]')) b.classList.toggle('active', b.dataset.mode === m);
@@ -625,6 +632,7 @@ cv.addEventListener('mousedown', e => {
   const sx = e.offsetX, sy = e.offsetY, w = S2W(sx, sy);
   const pan = () => { panStart = { sx, sy, ox: S.view.ox, oy: S.view.oy }; cv.style.cursor = 'grabbing'; };
   if (e.button === 1) return pan();
+  if (S.mode === 'mapedit') { if (!meDown(e, w)) pan(); return; }
   if (S.draw) {
     if (e.button === 2) return finishDraw();
     if (e.button !== 0) return;
@@ -694,6 +702,8 @@ window.addEventListener('mousemove', e => {
   const r = cv.getBoundingClientRect(), sx = e.clientX - r.left, sy = e.clientY - r.top;
   if (panStart) {
     S.view.ox = panStart.ox + sx - panStart.sx; S.view.oy = panStart.oy + sy - panStart.sy; redraw();
+  } else if (S.meStroke) {
+    meMove(e, S2W(sx, sy));
   } else if (S.drag && S.drag.dock) {
     // Station verschieben = alles andere entgegengesetzt verschieben; Ansicht so nachführen,
     // dass der Garten stehen bleibt und nur die Station der Maus folgt
@@ -727,6 +737,7 @@ window.addEventListener('mousemove', e => {
 });
 window.addEventListener('mouseup', e => {
   if (panStart) panStart = null;
+  if (S.meStroke) meUp();
   if (S.drag) { S.drag = null; refreshSide(); }
   const r = cv.getBoundingClientRect();
   updateHover(e.clientX - r.left, e.clientY - r.top);
@@ -779,6 +790,13 @@ window.addEventListener('keydown', e => {
   if (e.ctrlKey && e.key.toLowerCase() === 's') { e.preventDefault(); return saveProject(); }
   if (e.ctrlKey && e.key === 'Enter') { e.preventDefault(); return doPlan(); }
   if (typing) return;
+  if (S.mode === 'mapedit') {
+    if (e.ctrlKey && e.key.toLowerCase() === 'z') { e.preventDefault(); return meUndo(); }
+    const k = e.key.toLowerCase();
+    if (k === 'p') return meSeg('meTool', 'brush');
+    if (k === 'l') return meSeg('meTool', 'line');
+    if (k === '1' || k === '2' || k === '3') return meSeg('meVal', { 1: 129, 2: 127, 3: 0 }[k]);
+  }
   if (e.ctrlKey && e.key.toLowerCase() === 'z') { e.preventDefault(); return undo(); }
   if (e.ctrlKey && e.key.toLowerCase() === 'y') { e.preventDefault(); return redo(); }
   if (S.draw) {
@@ -969,6 +987,10 @@ async function saveProject() {
   const name = $('projName').value.trim();
   if (!name) { $('projName').focus(); return toast('Bitte einen Projektnamen eingeben', true); }
   await busy($('btnSave'), async () => {
+    if (name !== S.name) {          // anderes, schon vorhandenes Projekt nicht stillschweigend ersetzen
+      const exists = await fetch('/api/projects/' + encodeURIComponent(name)).then(r => r.ok).catch(() => false);
+      if (exists && !confirm(`Projekt „${name}“ gibt es schon. Überschreiben?\n(Zum Bearbeiten erst mit „Laden“ öffnen.)`)) return;
+    }
     await api('PUT', '/api/projects/' + encodeURIComponent(name), S.project);
     S.name = name; setClean(); store.set('last', name);
     toast(`Gespeichert: ${name}`); refreshProjectList();
@@ -1131,6 +1153,245 @@ $('btnRobSend').onclick = () => busy($('btnRobSend'), async () => {
   const r = await api('POST', '/api/robot/plan', { ...robot(), plans: S.plans, project: projectForPlan(), id: $('projName').value.trim() || undefined });
   toast(`Pläne ${r.variants.join(' + ')}, Zeitplan und Rückweg-Netz übertragen (${r.segments} Segmente). ${r.robot?.msg || ''}`, false, 7000);
 });
+
+// ── Slamkit-Karte ───────────────────────────────────────────────────────────
+// Zellen: 0 = unbekannt (durchsichtig), 1..127 = frei (hell), 128..255 = belegt (dunkel).
+// Daten kommen zeilenweise (Y außen ab real_y, X innen ab real_x); Bildzeile 0 = größtes Y.
+S.slamMap = null;
+function buildMapImage(m) {
+  const raw = Uint8Array.from(atob(m.cells), c => c.charCodeAt(0));
+  const w = m.dimension_x, h = m.dimension_y, cv2 = document.createElement('canvas');
+  cv2.width = w; cv2.height = h;
+  const c2 = cv2.getContext('2d'), img = c2.createImageData(w, h);
+  for (let i = 0; i < w; i++) for (let j = 0; j < h; j++) {
+    const v = raw[j * w + i], o = ((h - 1 - j) * w + i) * 4;
+    if (v === 0) continue;                                     // unbekannt: durchsichtig
+    if (v < 128) { img.data[o] = img.data[o + 1] = img.data[o + 2] = 255; img.data[o + 3] = 150; }
+    else { img.data[o] = img.data[o + 1] = img.data[o + 2] = 25; img.data[o + 3] = 230; }
+  }
+  c2.putImageData(img, 0, 0);
+  return { ...m, canvas: cv2, c2, raw };
+}
+function paintCell(m, i, j, v) {
+  if (i < 0 || j < 0 || i >= m.dimension_x || j >= m.dimension_y) return;
+  m.raw[j * m.dimension_x + i] = v;
+  const y = m.dimension_y - 1 - j;
+  m.c2.clearRect(i, y, 1, 1);
+  if (v === 0) return;
+  m.c2.fillStyle = v < 128 ? 'rgba(255,255,255,0.59)' : 'rgba(25,25,25,0.9)';
+  m.c2.fillRect(i, y, 1, 1);
+}
+function drawSlamMap() {
+  const m = S.slamMap;
+  if (!m || !$('mapShow').checked) return;
+  const d = S.project.dock_in_map || { x: 0, y: 0 };
+  const [x0, y1] = W2S(m.real_x - d.x, m.real_y + m.dimension_y * m.resolution - d.y);
+  const sz = m.resolution * S.view.scale;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(m.canvas, x0, y1, m.dimension_x * sz, m.dimension_y * sz);
+  ctx.imageSmoothingEnabled = true;
+}
+async function loadSlamMap(quiet) {
+  if (S.mapEdit) return;                 // beim Bearbeiten nicht von der Live-Karte überschreiben
+  try {
+    S.slamMap = buildMapImage(await api('GET', '/api/slamkit/map'));
+    const m = S.slamMap;
+    $('mapInfo').textContent = `Karte ${(m.dimension_x * m.resolution).toFixed(1)} × ${(m.dimension_y * m.resolution).toFixed(1)} m, `
+      + `${m.resolution * 100} cm je Zelle` + (S.project.dock_in_map ? '' : ' – Station noch nicht eingemessen, Lage daher ungefähr');
+    redraw();
+  } catch (e) { if (!quiet) toast('Karte laden: ' + e.message, true); }
+}
+async function refreshMapList() {
+  try {
+    const list = await api('GET', '/api/slamkit/maps');
+    $('mapList').innerHTML = list.length ? list.map(m => `<option value="${esc(m.name)}">${esc(m.name)} (${esc(m.modified)})</option>`).join('')
+      : '<option value="">– noch keine –</option>';
+  } catch { /* Server alt */ }
+}
+$('mapShow').addEventListener('change', () => { store.set('mapShow', $('mapShow').checked ? '1' : ''); if ($('mapShow').checked && !S.slamMap) loadSlamMap(); redraw(); });
+$('btnMapLoad').onclick = () => busy($('btnMapLoad'), () => loadSlamMap());
+$('btnMapSave').onclick = () => busy($('btnMapSave'), async () => {
+  const base = ($('projName').value.trim() || 'Karte').replace(/[^\w\- äöüÄÖÜß.]/g, '');
+  const name = `${base} ${new Date().toLocaleString('de-DE').replace(/[,:]/g, '-').replace(/\s+/g, ' ')}`;
+  const r = await api('POST', '/api/slamkit/map/save', { name });
+  toast(`Karte gesichert: „${r.name}“ (${r.size_m[0]} × ${r.size_m[1]} m)`);
+  refreshMapList();
+});
+$('btnMapSend').onclick = () => busy($('btnMapSend'), async () => {
+  const name = $('mapList').value;
+  if (!name) return toast('Keine gesicherte Karte ausgewählt', true);
+  const d = S.project.dock_in_map;
+  if (!confirm(`Karte „${name}“ ins Slamkit laden?\n\nDie aktuelle Karte im Slamkit wird ÜBERSCHRIEBEN. Danach lokalisiert `
+    + `sich der Roboter neu – er sollte dafür in der Station stehen` + (d ? '.' : ' (Station ist nicht eingemessen, es wird (0, 0) angenommen).'))) return;
+  toast('Karte wird gesendet, Roboter lokalisiert sich … (bis 1 Minute)', false, 60000);
+  const r = await api('POST', '/api/slamkit/map/send', { name, x: d ? d.x : 0, y: d ? d.y : 0 });
+  toast(`Karte gesendet. Lokalisierungsqualität: ${r.quality}`, !(r.quality >= 50), 8000);
+  loadSlamMap(true);
+});
+// ── Karte von Hand bearbeiten ───────────────────────────────────────────────
+S.mapEdit = null;            // { name, hist: [Uint8Array], dirty }
+S.meStroke = null;           // laufender Strich: { last: [i, j] } bzw. Linie { a: [x, y], b: [x, y] }
+const meVal = () => +document.querySelector('#meVal .on').dataset.v;
+const meTool = () => document.querySelector('#meTool .on').dataset.v;
+function meSeg(id, v) { for (const b of document.querySelectorAll(`#${id} button`)) b.classList.toggle('on', b.dataset.v === String(v)); }
+for (const id of ['meTool', 'meVal']) for (const b of document.querySelectorAll(`#${id} button`)) b.onclick = () => meSeg(id, b.dataset.v);
+function meSizeInfo() { if (S.slamMap) $('meSizeM').textContent = `= ${Math.round(+$('meSize').value * S.slamMap.resolution * 100)} cm`; }
+$('meSize').addEventListener('input', meSizeInfo);
+/** Planer-Koordinate → Kartenzelle (gleiche Lage wie drawSlamMap). */
+function meCell(w) {
+  const m = S.slamMap, d = S.project.dock_in_map || { x: 0, y: 0 };
+  return [Math.floor((w[0] + d.x - m.real_x) / m.resolution), Math.floor((w[1] + d.y - m.real_y) / m.resolution)];
+}
+function meDab(i, j) {
+  const n = Math.max(1, Math.min(20, +$('meSize').value || 1)), o = Math.floor((n - 1) / 2), v = meVal();
+  for (let a = 0; a < n; a++) for (let b = 0; b < n; b++) paintCell(S.slamMap, i - o + a, j - o + b, v);
+}
+function meLine(c0, c1) {                // Bresenham von Zelle zu Zelle
+  let [x0, y0] = c0; const [x1, y1] = c1;
+  const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  let err = dx + dy;
+  for (;;) {
+    meDab(x0, y0);
+    if (x0 === x1 && y0 === y1) break;
+    const e2 = 2 * err;
+    if (e2 >= dy) { err += dy; x0 += sx; }
+    if (e2 <= dx) { err += dx; y0 += sy; }
+  }
+}
+function meSnap(a, b, free) {            // Umschalt: Linie auf 0/45/90° einrasten
+  if (free) return b;
+  const dx = b[0] - a[0], dy = b[1] - a[1], L = Math.hypot(dx, dy);
+  const ang = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+  return [a[0] + L * Math.cos(ang), a[1] + L * Math.sin(ang)];
+}
+function mePush() {
+  const h = S.mapEdit.hist; h.push(S.slamMap.raw.slice()); if (h.length > 50) h.shift();
+  S.mapEdit.dirty = true;
+}
+function meUndo() {
+  const h = S.mapEdit && S.mapEdit.hist; if (!h || !h.length) return;
+  const old = h.pop(), m = S.slamMap;
+  for (let k = 0; k < old.length; k++) if (old[k] !== m.raw[k]) paintCell(m, k % m.dimension_x, Math.floor(k / m.dimension_x), old[k]);
+  redraw();
+}
+function meDown(e, w) {
+  if (!S.mapEdit || e.button !== 0) return false;
+  mePush();
+  if (meTool() === 'line') S.meStroke = { a: w, b: w };
+  else { const c = meCell(w); meDab(...c); S.meStroke = { last: c }; }
+  redraw(); return true;
+}
+function meMove(e, w) {
+  const st = S.meStroke; if (!st) return;
+  if (st.a) st.b = meSnap(st.a, w, !e.shiftKey);
+  else { const c = meCell(w); meLine(st.last, c); st.last = c; }
+  redraw();
+}
+function meUp() {
+  const st = S.meStroke; if (!st) return;
+  if (st.a) meLine(meCell(st.a), meCell(st.b));
+  S.meStroke = null; redraw();
+}
+function drawMeStroke() {                // Vorschau der Linie
+  const st = S.meStroke; if (!st || !st.a || S.mode !== 'mapedit') return;
+  const [x0, y0] = W2S(...st.a), [x1, y1] = W2S(...st.b);
+  ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1);
+  ctx.lineWidth = Math.max(1, +$('meSize').value * S.slamMap.resolution * S.view.scale);
+  ctx.strokeStyle = meVal() >= 128 ? 'rgba(25,25,25,.7)' : meVal() ? 'rgba(255,255,255,.8)' : 'rgba(200,60,60,.5)';
+  ctx.lineCap = 'square'; ctx.stroke(); ctx.lineCap = 'butt';
+  const L = Math.hypot(st.b[0] - st.a[0], st.b[1] - st.a[1]);
+  ctx.fillStyle = css('--text'); ctx.font = '12px system-ui'; ctx.fillText(`${L.toFixed(2)} m`, x1 + 8, y1 - 8);
+}
+async function meOpen() {
+  const name = $('mapList').value;
+  if (!name) return toast('Erst eine Karte sichern und auswählen', true);
+  if (S.mapEdit && S.mapEdit.dirty && !confirm('Ungespeicherte Kartenänderungen verwerfen?')) return;
+  S.slamMap = buildMapImage(await api('GET', '/api/slamkit/maps/' + encodeURIComponent(name)));
+  S.mapEdit = { name, hist: [], dirty: false };
+  $('meName').value = /bearbeitet$/.test(name) ? name : `${name} bearbeitet`;
+  $('mapShow').checked = true; $('mapEditBox').hidden = false; meSizeInfo();
+  setMode('mapedit');
+  toast(`Karte „${name}“ wird bearbeitet. Gesendet wird sie erst mit „Zum Slamkit senden“.`, false, 5000);
+}
+function meClose(force) {
+  if (!S.mapEdit) return true;
+  if (!force && S.mapEdit.dirty && !confirm('Ungespeicherte Kartenänderungen verwerfen?')) return false;
+  S.mapEdit = null; S.meStroke = null; $('mapEditBox').hidden = true;
+  if (S.mode === 'mapedit') setMode('view');
+  loadSlamMap(true);
+  return true;
+}
+async function meSave() {
+  const name = $('meName').value.trim(), m = S.slamMap;
+  if (!name) return toast('Bitte einen Namen eingeben', true);
+  const exists = [...$('mapList').options].some(o => o.value === name);
+  if (exists && name !== S.mapEdit.name && !confirm(`Karte „${name}“ gibt es schon. Überschreiben?`)) return;
+  let bin = ''; for (let k = 0; k < m.raw.length; k += 0x8000) bin += String.fromCharCode.apply(null, m.raw.subarray(k, k + 0x8000));
+  await api('PUT', '/api/slamkit/maps/' + encodeURIComponent(name), {
+    dimension_x: m.dimension_x, dimension_y: m.dimension_y, real_x: m.real_x, real_y: m.real_y,
+    resolution: m.resolution, cells: btoa(bin), edited_from: S.mapEdit.name });
+  S.mapEdit.name = name; S.mapEdit.dirty = false;
+  await refreshMapList(); $('mapList').value = name;
+  toast(`Karte „${name}“ gespeichert`);
+}
+$('btnMapEdit').onclick = () => busy($('btnMapEdit'), meOpen);
+$('btnMeUndo').onclick = meUndo;
+$('btnMeSave').onclick = () => busy($('btnMeSave'), meSave);
+$('btnMeClose').onclick = () => meClose();
+window.addEventListener('beforeunload', e => { if (S.mapEdit && S.mapEdit.dirty) e.preventDefault(); });
+
+try { $('mapShow').checked = store.get('mapShow', '') === '1'; } catch { /* egal */ }
+refreshMapList();
+if ($('mapShow').checked) loadSlamMap(true);
+setInterval(() => { if ($('mapShow').checked) loadSlamMap(true); }, 15000);
+
+// ── Slamkit: Roboterposition ────────────────────────────────────────────────
+/** Slamware-Kartenkoordinaten → Planer (Station = Ursprung, Achsen parallel zur Karte). */
+function mapToPlan(p) {
+  const d = S.project.dock_in_map;
+  return d ? [p.x - d.x, p.y - d.y] : [p.x, p.y];
+}
+function drawRobot() {
+  const sk = S.sk;
+  if (!sk || !sk.online || !sk.pose) return;
+  const [x, y] = mapToPlan(sk.pose), [sx, sy] = W2S(x, y);
+  const r = Math.max(9, 0.25 * S.view.scale), calibrated = !!S.project.dock_in_map;
+  ctx.save(); ctx.translate(sx, sy); ctx.rotate(-sk.pose.yaw);
+  ctx.beginPath(); ctx.moveTo(r * 1.5, 0); ctx.lineTo(-r, r); ctx.lineTo(-r * 0.5, 0); ctx.lineTo(-r, -r); ctx.closePath();
+  ctx.fillStyle = calibrated ? '#1565c0' : 'rgba(21,101,192,.35)'; ctx.fill();
+  ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; if (!calibrated) ctx.setLineDash([3, 3]); ctx.stroke();
+  ctx.restore(); ctx.setLineDash([]);
+  ctx.fillStyle = '#1565c0'; ctx.font = '600 11px system-ui';
+  ctx.fillText(calibrated ? 'Roboter' : 'Roboter (Station nicht eingemessen)', sx + r + 6, sy - r);
+}
+async function pollSlamkit() {
+  try { S.sk = await api('GET', '/api/slamkit'); } catch { S.sk = null; }
+  const el = $('skStatus'), sk = S.sk;
+  if (sk && sk.online) {
+    const q = sk.quality;
+    el.className = 'sk ' + (q != null && q < 50 ? 'weak' : 'on');
+    el.textContent = `Slamkit an · Lokalisierung ${q ?? '–'} %`;
+    el.title = `${sk.host} · Position x ${sk.pose.x.toFixed(2)} y ${sk.pose.y.toFixed(2)} m (Slamware-Karte)`
+      + (q != null && q < 50 ? ' · Lokalisierung unsicher' : '');
+  } else {
+    el.className = 'sk off'; el.textContent = 'Slamkit aus';
+    el.title = sk ? `${sk.host} nicht erreichbar: ${sk.error || ''}` : 'Server nicht erreichbar';
+  }
+  $('btnDockHere').disabled = !(sk && sk.online && sk.pose);
+  const d = S.project.dock_in_map;
+  $('dockMapInfo').textContent = d ? `eingemessen: x ${(+d.x).toFixed(2)}, y ${(+d.y).toFixed(2)} (Karte)` : 'noch nicht eingemessen';
+  redraw();
+}
+setInterval(pollSlamkit, 500);
+$('btnDockHere').onclick = () => {
+  const p = S.sk?.pose; if (!p) return;
+  if (S.project.dock_in_map && !confirm('Station neu einmessen? Flächen und Wege bleiben relativ zur Station, '
+    + 'ihre Lage auf der Slamware-Karte ändert sich dadurch.')) return;
+  snapshot();
+  S.project.dock_in_map = { x: +p.x.toFixed(3), y: +p.y.toFixed(3), yaw: +p.yaw.toFixed(4) };
+  changed(); pollSlamkit();
+  toast('Station eingemessen: Roboterposition ist jetzt der Ursprung.');
+};
 
 // ── Neue Programmversion erkennen ───────────────────────────────────────────
 let codeVersion = null;

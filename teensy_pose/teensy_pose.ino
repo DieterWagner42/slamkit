@@ -22,7 +22,7 @@ using namespace qindesign::network;
 
 // ── Konfiguration ────────────────────────────────────────────────────────────
 
-const IPAddress ROBOT_IP(192, 168, 178, 105);
+const IPAddress ROBOT_IP(192, 168, 178, 182);   // Orange Pi (Slamkit); über Patchkabel: 10.42.0.1
 const uint16_t  ROBOT_PORT      = 1445;
 const uint32_t  POLL_MS         = 10;     // min. Abstand zwischen zwei Anfragen
 const uint32_t  RESP_TIMEOUT_MS = 1000;   // Antwort verloren → nächste Anfrage

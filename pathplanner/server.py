@@ -3,7 +3,8 @@
 Mähplaner – Web-Oberfläche + Planungs-Server.
 
   pip install shapely
-  python server.py [port]          → http://127.0.0.1:8080
+  python server.py [port] [host]   → http://127.0.0.1:8080
+                                     host 0.0.0.0 = im Heimnetz erreichbar (keine Anmeldung!)
 
 Projekte werden als JSON unter projects/<name>.json gespeichert.
 """
@@ -23,6 +24,11 @@ sys.path.insert(0, HERE)
 from planner import DEFAULTS, best_order, plan_variants, split_area  # noqa: E402
 from returns import build_return_graph, longest_return, return_path, robot_graph  # noqa: E402
 from robotlink import RobotLink             # noqa: E402
+from slamkit import SlamkitPoller, fetch_map, rle_decode, rle_encode, send_map  # noqa: E402
+
+# Slamkit (Slamware-RPC): auf dem Orange Pi lokal; am PC z. B. SLAMKIT_HOST=192.168.178.182
+SLAMKIT = SlamkitPoller(os.environ.get("SLAMKIT_HOST", "127.0.0.1"),
+                        int(os.environ.get("SLAMKIT_PORT", "1445"))).start()
 from sim import simulate                    # noqa: E402
 
 STATIC = os.path.join(HERE, "static")
@@ -37,6 +43,15 @@ def code_version():
     files = [os.path.join(STATIC, f) for f in os.listdir(STATIC)]
     files += [os.path.join(HERE, f) for f in ("planner.py", "geom.py", "sim.py", "robotlink.py")]
     return str(int(max(os.path.getmtime(f) for f in files if os.path.isfile(f))))
+
+
+MAPS = os.path.join(PROJECTS, "maps")    # gesicherte Slamkit-Karten (wie Projekte: nicht im Deploy)
+
+
+def map_path(name):
+    if not NAME_RE.match(name) or name.startswith("."):
+        raise ValueError("Ungültiger Kartenname")
+    return os.path.join(MAPS, name + ".json")
 
 
 def project_path(name):
@@ -81,6 +96,49 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── Routen ────────────────────────────────────────────────────────────────
     def route(self, method, path):
+        if path == "/api/slamkit" and method == "GET":
+            return SLAMKIT.status()
+        if path == "/api/slamkit/map" and method == "GET":          # Karte zum Anzeigen
+            import base64
+            m = fetch_map(SLAMKIT.host, SLAMKIT.port)
+            cells = rle_decode(m.pop("map_data"))
+            return dict(m, cells=base64.b64encode(cells).decode())
+        if path == "/api/slamkit/maps" and method == "GET":         # gesicherte Karten
+            os.makedirs(MAPS, exist_ok=True)
+            return [{"name": f[:-5], "modified": time.strftime("%d.%m.%Y %H:%M", time.localtime(
+                os.path.getmtime(os.path.join(MAPS, f))))} for f in sorted(os.listdir(MAPS)) if f.endswith(".json")]
+        if path == "/api/slamkit/map/save" and method == "POST":    # Karte vom Slamkit sichern
+            name = self.body()["name"]
+            p = map_path(name)
+            m = fetch_map(SLAMKIT.host, SLAMKIT.port)
+            m["saved"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            os.makedirs(MAPS, exist_ok=True)
+            json.dump(m, open(p, "w", encoding="utf-8"))
+            return {"ok": True, "name": name, "size_m": [round(m["dimension_x"] * m["resolution"], 2),
+                                                         round(m["dimension_y"] * m["resolution"], 2)]}
+        if path.startswith("/api/slamkit/maps/"):                   # einzelne gesicherte Karte
+            import base64
+            p = map_path(path[len("/api/slamkit/maps/"):])
+            if method == "GET":                                     # zum Bearbeiten: Zellen entpackt
+                m = json.load(open(p, encoding="utf-8"))
+                cells = rle_decode(m.pop("map_data"))
+                return dict(m, cells=base64.b64encode(cells).decode())
+            if method == "PUT":                                     # bearbeitete Karte speichern
+                b = self.body()
+                cells = base64.b64decode(b["cells"])
+                if len(cells) != b["dimension_x"] * b["dimension_y"]:
+                    raise ValueError("Kartengröße passt nicht zu den Zellen")
+                m = {k: b[k] for k in ("dimension_x", "dimension_y", "real_x", "real_y", "resolution")}
+                m["map_data"] = rle_encode(cells)
+                m["saved"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                m["edited_from"] = b.get("edited_from")
+                os.makedirs(MAPS, exist_ok=True)
+                json.dump(m, open(p, "w", encoding="utf-8"))
+                return {"ok": True}
+        if path == "/api/slamkit/map/send" and method == "POST":    # Karte ins Slamkit laden (überschreibt!)
+            b = self.body()
+            m = json.load(open(map_path(b["name"]), encoding="utf-8"))
+            return send_map(SLAMKIT.host, SLAMKIT.port, m, float(b.get("x", 0)), float(b.get("y", 0)))
         if path == "/api/version" and method == "GET":
             return {"version": code_version()}
         if path == "/api/defaults" and method == "GET":
@@ -179,8 +237,9 @@ def main():
     sys.stdout.reconfigure(errors="replace")
     sys.stderr.reconfigure(errors="replace")
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"Mähplaner läuft: http://127.0.0.1:{port}  (Strg+C beendet)")
+    host = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"   # 0.0.0.0 = im ganzen Netz erreichbar
+    srv = ThreadingHTTPServer((host, port), Handler)
+    print(f"Mähplaner läuft: http://{host}:{port}  (Strg+C beendet)", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

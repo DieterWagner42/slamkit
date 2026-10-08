@@ -41,6 +41,8 @@
       <div class="row"><label>Station</label><span class="small">Ausfahrrichtung</span>
         <input id="dockYaw" type="number" step="5" title="Richtung, in die der Roboter die Station verlässt (0° = +x)"><span class="unit">°</span></div>
       <div class="row small">Station verschieben: das orange Quadrat auf der Karte ziehen. Drehen: den Kreis an der Pfeilspitze ziehen.</div>
+      <div class="row btns"><button id="btnDockHere" disabled title="Roboter steht in der Station → seine Slamkit-Position wird zum Ursprung">Station = Roboterposition</button>
+        <span id="dockMapInfo" class="small"></span></div>
       <div id="selBox" hidden>
         <div class="row"><label>Name</label><input id="selName"></div>
         <div class="row" id="selAngleRow"><label>Bahnwinkel °</label><input id="selAngle" type="number" step="1" placeholder="automatisch"></div>
@@ -68,6 +70,28 @@
         <label>Tempo mähen</label><input data-set="speed_mow" type="number" step="0.05" min="0.05"><span class="unit">m/s</span>
         <label>Tempo fahren</label><input data-set="speed_travel" type="number" step="0.05" min="0.05"><span class="unit">m/s</span>
       </div>
+    </section>
+
+    <section>
+      <h2>Slamkit-Karte</h2>
+      <div class="row btns">
+        <label class="check"><input type="checkbox" id="mapShow"> als Hintergrund</label>
+        <button id="btnMapLoad">Aktualisieren</button>
+        <button id="btnMapSave">Karte sichern</button>
+      </div>
+      <div class="row"><label>Gesichert</label><select id="mapList"></select></div>
+      <div class="row btns"><button id="btnMapEdit" title="Gesicherte Karte von Hand bearbeiten">Bearbeiten</button></div>
+      <div id="mapEditBox" hidden>
+        <div class="row"><label>Werkzeug</label><div class="seg" id="meTool">
+          <button data-v="brush" class="on" title="Pinsel (P)">Pinsel</button><button data-v="line" title="Gerade Linie (L) · Umschalt = waagrecht/senkrecht/45°">Linie</button></div></div>
+        <div class="row"><label>Malt</label><div class="seg" id="meVal">
+          <button data-v="129" class="on" title="Hindernis / Wand (1)">Wand</button><button data-v="127" title="Radierer: freie Fläche (2)">Frei</button><button data-v="0" title="Unbekannt (3)">Unbekannt</button></div></div>
+        <div class="row"><label>Breite</label><input type="number" id="meSize" min="1" max="20" value="1" title="in Zellen"> <span class="small" id="meSizeM"></span></div>
+        <div class="row"><label>Name</label><input id="meName"></div>
+        <div class="row btns"><button id="btnMeUndo" title="Strg+Z">Rückgängig</button><button id="btnMeSave">Speichern</button><button id="btnMeClose">Beenden</button></div>
+      </div>
+      <div class="row btns"><button id="btnMapSend" class="danger" title="Überschreibt die Karte im Slamkit und lokalisiert den Roboter neu">Zum Slamkit senden …</button></div>
+      <div class="row small" id="mapInfo">Die Karte liegt über die eingemessene Station unter Flächen und Wegen.</div>
     </section>
 
     <section>
@@ -136,7 +160,9 @@
       <button data-mode="split" title="Fläche entlang einer Linie teilen (T)">✂ Teilen</button>
       <button data-mode="obstacle" title="Hindernis für die Simulation (H)">● Hindernis</button>
       <button data-mode="return" title="Rückweg zur Station bei leerem Akku testen (R)">↩ Rückweg</button>
+      <button data-mode="mapedit" id="btnModeMap" hidden title="Slamkit-Karte bearbeiten">▦ Karte</button>
       <span class="sep"></span>
+      <span id="skStatus" class="sk off" title="Slamkit (Slamware) – Position des Roboters">Slamkit …</span>
       <button id="btnUndo" title="Strg+Z">↶</button>
       <button id="btnRedo" title="Strg+Y">↷</button>
       <button id="btnFit" title="Alles zeigen (0)">⤢</button>

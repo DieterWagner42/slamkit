@@ -11,7 +11,7 @@ details encoded in the Python scripts (RLE codec, STCM binary layout, map orient
 angle convention) are the result of that reverse-engineering and should be treated as
 load-bearing, not incidental.
 
-Robot address is hardcoded as `192.168.178.105:1445` in each script (overridable via CLI args /
+Robot address is hardcoded as `192.168.178.182:1445` in each script (overridable via CLI args /
 sketch constants).
 
 ## Components
@@ -38,11 +38,36 @@ sketch constants).
   left/right speed magnitude) + digital direction and stop pins per motor, two AS5600 encoders on `Wire1`/`Wire2`
   (fixed address 0x36, so one per bus). Serial command interface, ramping, command timeout.
   Step 1 toward the goal: Teensy follows a path using Slamware pose fused with wheel odometry.
+- `mower_base/mower_base.ino` — Teensy 4.1 drive firmware (hard real-time part of the mower).
+  AS5600 at 1 kHz on Wire1/Wire2 at 400 kHz (1 MHz measured 100 % errors with the robot's pull-ups;
+  gear ratio ≈ 73: 300000 counts per wheel rev), wheel
+  speed control (voltage-dependent `calcADC` feedforward from the old ESP32 sketch + PI on the
+  measured speed), odometry, INA3221 battery with "low"/"critical" flags, light-barrier counter,
+  250 ms command watchdog → brake. Talks UDP to the Pi over a patch cable (Teensy 10.42.0.2,
+  Pi 10.42.0.1). Types must be declared before the first function (Arduino prototype issue).
+- `pi/` — ROS Noetic side on the Orange Pi (Ubuntu, home LAN 192.168.178.182; SSH open). `mower_proto.py` is the UDP packet
+  format (STAT 60 B Teensy→Pi at 100 Hz, CMD 18 B Pi→Teensy at 50 Hz, CRC-16/CCITT-FALSE). It
+  must match the packed structs in `mower_base.ino`. `mower_base_node.py` publishes `/odom` for
+  `slamware_ros_bridge` (the bridge uses only `pose.pose`), plus `/mower/battery*` and
+  `/mower/status`. It takes drive commands on `/mower/cmd_vel`, not `/cmd_vel` (the bridge's
+  `/cmd_vel` isn't supported). `fake_teensy.py` simulates the Teensy for tests without hardware.
+  `teleop_node.py` reads a Sony controller (PS3/PS4/PS5) via evdev `/dev/input/event*`, found by name (the Pro kernel has no joydev, so no js0; L1 = deadman) →
+  `/mower/cmd_vel_teleop`, which overrides `/mower/cmd_vel` in `mower_base_node`. The Orange Pi
+  has no Bluetooth adapter: use a USB dongle or a USB cable.
+  Architecture decision: path following runs on the Pi; the Teensy only does motors/encoders/safety.
+- `SlamkitMower/` (gitignored, contains WiFi credentials) — the user's old ESP32 base sketch.
+  It is the source of the wheel parameters and the `calcADC` voltage curve.
 - `pathplanner/` — lawn-mower coverage planner (the robot is becoming a mower): stdlib HTTP
   server (`server.py`) + vanilla-JS canvas UI (`static/`) for drawing/editing areas, no-go
   zones and transit paths; planning in `planner.py` (shapely: headland laps, boustrophedon
   lanes, Dubins turns via `geom.py`, weighted visibility-graph transfers that prefer mowed
-  ground, fill passes for missed wedges). `returns.py` builds the return-to-dock graph
+  ground, fill passes for missed wedges). `slamkit.py` polls Slamware getpose and localization
+  quality read-only (host from env `SLAMKIT_HOST`, default 127.0.0.1) for the live robot marker;
+  `dock_in_map` converts map → planner frame. The same module fetches/uploads the Slamkit
+  occupancy map (`fetch_map`, `send_map`, own `rle_decode`/`rle_encode`); saved maps live in
+  `pathplanner/projects/maps/` and can be hand-edited in the UI ("▦ Karte" mode: brush/line,
+  wall 129 / free 127 / unknown 0). Uploading a map switches the Slamkit to localization-only,
+  so edits persist. `returns.py` builds the return-to-dock graph
   (low battery: robot may only drive inside areas or on transits) and holds the reference
   lookup the robot will run. `sim.py` simulates the on-robot rule for lanes
   blocked by unknown obstacles; it is written to be ported to the Teensy. `robotlink.py`
@@ -72,11 +97,16 @@ paths that must work elsewhere.
   see this delimiter.
 - Map and laser payloads are Slamtec's own RLE compression, Base64-encoded on top. The codec is
   split across the scripts: `slamkit_viewer.py` has only `rle_decode`, `stcm_upload.py` has only
-  `rle_encode` (sentinels `0x81`/`0x7F`). Format: 9-byte header `RLE` + sentinel1 + sentinel2 +
-  uint32 LE size; run-length triples `[s1][count][value]`, escape byte `s2` for literal `s1`.
-  No shared module — keep both halves in sync if the format assumptions change.
+  `rle_encode` (sentinels `0x81`/`0x7F`); `pathplanner/slamkit.py` has its own `rle_decode`.
+  Format: 9-byte header `RLE` + sentinel + alternate sentinel + uint32 LE size; tokens
+  `[s][count][value]`: count > 0 = run, count == 0 = `value` becomes the new sentinel (that is
+  how a literal byte equal to `s` is written). There is NO separate escape byte. This was verified
+  byte-exact against SDK output (`maps/sdk_sync.net_response.json` vs. `sdk_sync.raw.bin`); an older
+  "s2 = escape" decoder produced striped garbage. `rle_encode` never switches sentinels and
+  encodes `0x81`/`0x7F` as runs, which is valid under this rule.
 - Occupancy grid pixel values: `0=unknown`, `1-127=free`, `128-255=occupied`; the map API returns
-  data column-major (X outer, Y inner) and `decode_map` transposes it to `(dim_y, dim_x)`.
+  data row-major (Y outer from `real_y`, X inner from `real_x`) → `reshape(dim_y, dim_x)`, row 0
+  at the bottom. (The old "column-major + transpose" claim was an artifact of the broken RLE decoder.)
   Rendering matches the official `map2bmp` formula: `pixel = (uint8_value + 128) % 256`.
   If you touch map decoding, verify against `slamware_sdk_windows_vs19/samples/map2bmp`.
 - Laser angle convention: the robot reports angle increasing CCW in a left-handed system, which
@@ -86,6 +116,39 @@ paths that must work elsewhere.
   (`dimension_height`, `home_dock_pose`) via byte-pattern search rather than a full binary
   schema — see `slamware_sdk_windows_vs19/samples/stcm_parser` for the canonical format if
   extending this.
+
+## Orange Pi deployment
+
+Main robot computer since 2026-10-08: **Orange Pi 5 Pro** (`ssh orangepi5pro`, user `orangepi`, Ethernet
+`enP4p65s0` 192.168.178.183, WLAN `wlan0` 192.168.178.181; onboard Bluetooth). It runs Slamkit 5.1.1
+(needed `libssl1.0.0` from Ubuntu bionic), the bridge in `~/slamware_ros_bridge`, the planner
+(http://192.168.178.183:8080) and `~/mower_ws`. `./deploy_orangepi.sh` targets it by default.
+The user's PS3 controller (00:19:C1:DE:DF:94) pairs over the onboard Bluetooth without a USB slot.
+Its master address was set on the PC with SixaxisPairTool. `pi/ps3_register.sh` (sudo) writes the
+BlueZ device info and a hand-built SDP cache record containing the real DS3 report descriptor: BlueZ
+5.53's own SDP query to the controller fails here ("error updating services: Input/output error"),
+and hid-sony does not replace the descriptor over BT. It also sets `ClassicBondedOnly=false`.
+As of 2026-10-08 the Pro has **no WLAN/BT antenna** attached (U.FL connector). The BT link quality is 0,
+WLAN is at −83 dBm, and the controller only works within a few cm. Suspect the antenna before the software
+when BT or WLAN act flaky. Teleop test without the robot: `~/turtle_test.sh` on the Pro (turtlesim on the
+RDP display :10, relay `/mower/cmd_vel_teleop` → `/turtle1/cmd_vel`). In
+the mower, its single Ethernet port goes to the Teensy (10.42.0.1) and home LAN is WLAN only.
+The old Orange Pi 5 is described below.
+
+The planner first ran on the old Orange Pi (`ssh orangepi`, user `dieter`, key `~/.ssh/id_ed25519_orangepi`;
+`sudo` needs the user's password, so leave root-level steps to the user).
+- Code lives in `~/slamkit/{pathplanner,pi}`. The planner web server is started by
+  `~/slamkit/start_planner.sh` (crontab `@reboot`) at http://192.168.178.182:8080, log
+  `~/slamkit/planner.log`. shapely 2.0.7 is installed via `pip --user` (Python 3.8).
+- ROS package `mower` lives in a separate workspace `~/mower_ws`. Don't touch `~/slamkit_ws`:
+  it holds the Slamkit/bridge setup. roscore and `slamware_ros_bridge` are started by the user.
+- Update with `./deploy_orangepi.sh`. It never copies `pathplanner/projects/`: the projects on
+  the Pi are the master copy now. It also strips CRLF, because Windows line endings broke the
+  `#!/usr/bin/env python3` shebang.
+- Don't `pkill -f <name>` inside an ssh command whose own command line contains that name: it
+  kills the ssh session. Kill by PID instead (`pgrep -f "python3 .*name[.]py"`).
+- When testing `mower_base_node` there, remap `_odom_topic:=/mower/odom_test`. Otherwise fake
+  odometry reaches the live SLAM through the bridge's `/odom` subscription.
 
 ## Running
 

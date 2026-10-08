@@ -60,6 +60,17 @@ werden sie wiederhergestellt (bis gespeichert wird).
 Überlappung benachbarter Bahnen in **Prozent der Schnittbreite** (0–90 %, Standard 15 %);
 Bahnabstand = Schnittbreite × (1 − Überlappung). Alte Projekte mit Meterangabe werden umgerechnet.
 
+## Slamkit-Anbindung (`slamkit.py`)
+
+Der Server fragt das Slamkit (Slamware-RPC, Standard `127.0.0.1:1445`, am PC
+`SLAMKIT_HOST=192.168.178.182`) 5× pro Sekunde nach Position und Lokalisierungs-Qualität – nur
+lesend. Oben in der Werkzeugleiste: „Slamkit an · Lokalisierung n %“ (orange unter 50 %) bzw.
+„Slamkit aus“. Ist es an, erscheint der Roboter als blauer Pfeil auf der Karte.
+
+Umrechnung: Slamware-Kartenkoordinaten minus `dock_in_map` = Planer-Koordinaten (Station =
+Ursprung, Achsen parallel). „Station = Roboterposition“ (Roboter steht in der Station) misst die
+Station ein. Ohne Einmessung wird die rohe Kartenposition blass mit Hinweis gezeigt.
+
 ## Planung (`planner.py`)
 
 | Schritt | Verfahren |
