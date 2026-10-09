@@ -16,3 +16,6 @@ pathplanner/projects/
 
 # Enthält WLAN-Zugangsdaten – nicht ins Repo
 SlamkitMower/
+
+# RoboStudio-Exporte (Slamkit-Konfiguration)
+robo.cube_*
