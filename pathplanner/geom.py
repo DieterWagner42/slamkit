@@ -131,8 +131,9 @@ def seg_points(s, step=0.05):
 
 
 def seg_end_pose(s):
-    if s["t"] == "L":
-        return s["x1"], s["y1"], math.atan2(s["y1"] - s["y0"], s["x1"] - s["x0"])
+    if s["t"] == "L":                  # rev: rückwärts gefahren – Fahrzeug blickt entgegen der Linie
+        h = math.atan2(s["y1"] - s["y0"], s["x1"] - s["x0"])
+        return s["x1"], s["y1"], wrap(h + math.pi) if s.get("rev") else h
     if s["t"] == "A":
         a = s["a0"] + s["da"]
         sgn = 1.0 if s["da"] > 0 else -1.0
@@ -192,6 +193,15 @@ class PathBuilder:
         if abs(wrap(hh - self.h)) > self.pivot_tol:
             self.pivot_to(hh)
         self.add({"t": "L", "x0": self.x, "y0": self.y, "x1": x, "y1": y}, kind, mow, **extra)
+
+    def reverse_to(self, x, y, kind, mow=False, **extra):
+        """Rückwärts gerade nach (x, y); Blickrichtung bleibt (vorher passend drehen)."""
+        if math.hypot(x - self.x, y - self.y) < 1e-4:
+            return
+        back = wrap(math.atan2(y - self.y, x - self.x) + math.pi)
+        if abs(wrap(back - self.h)) > 1e-3:
+            self.pivot_to(back)
+        self.add({"t": "L", "x0": self.x, "y0": self.y, "x1": x, "y1": y, "rev": True}, kind, mow, **extra)
 
     def polyline(self, pts, kind, mow, **extra):
         for x, y in pts:

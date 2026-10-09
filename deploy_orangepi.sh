@@ -10,7 +10,7 @@ tar --exclude='__pycache__' --exclude='pathplanner/projects' -czf - pathplanner 
   | ssh -o BatchMode=yes "$HOST" 'mkdir -p ~/slamkit && tar -xzf - -C ~/slamkit'
 ssh -o BatchMode=yes "$HOST" 'set -e
   cd ~/slamkit && find pi pathplanner -name "*.py" -o -name "*.launch" -o -name "*.sh" -o -name "*.service" | xargs sed -i "s/\r$//"
-  cp pi/mower_proto.py pi/mower_base_node.py pi/teleop_node.py pi/fake_teensy.py ~/mower_ws/src/mower/scripts/
+  cp pi/mower_proto.py pi/mower_base_node.py pi/teleop_node.py pi/fake_teensy.py pi/lidar_sleep_node.py pi/obstacle.py pi/obstacle_node.py ~/mower_ws/src/mower/scripts/
   cp pi/mower_base.launch ~/mower_ws/src/mower/launch/
   chmod +x ~/mower_ws/src/mower/scripts/*.py pi/*.sh
   if systemctl is-enabled -q mower-planner 2>/dev/null; then

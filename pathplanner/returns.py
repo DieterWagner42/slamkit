@@ -110,7 +110,11 @@ def build_return_graph(project):
              for aid, g in areas_g.items()}
     transits = [{"name": t.get("name") or t.get("id"), "points": t["points"]}
                 for t in project.get("transits", []) or [] if len(t.get("points", [])) >= 2]
-    return {"nodes": nodes, "areas": rings, "transits": transits, "attach_tol": tol,
+    yaw = float((project.get("dock") or {}).get("yaw") or 0.0)
+    ud = float(st.get("undock_distance", 0.6))
+    dock = {"approach": [round(ud * math.cos(yaw), 3), round(ud * math.sin(yaw), 3)],   # Vorplatz
+            "heading_in": round(math.atan2(-math.sin(yaw), -math.cos(yaw)), 4)}       # vorwärts hinein
+    return {"nodes": nodes, "areas": rings, "transits": transits, "attach_tol": tol, "dock": dock,
             "_vis": vis, "_areas_g": areas_g}
 
 
@@ -173,6 +177,8 @@ def robot_graph(graph):
         "nodes": [[n["x"], n["y"], idx.get(n["area"], -1), n["next"], n["cost"] if n["cost"] is not None else -1]
                   for n in graph["nodes"]],
         "transits": [t["points"] for t in graph["transits"]],
+        # Andocken: zum Vorplatz, auf heading_in drehen, vorwärts nach (0, 0)
+        "dock": graph.get("dock"),
     }
 
 

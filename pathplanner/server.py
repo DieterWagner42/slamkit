@@ -24,7 +24,9 @@ sys.path.insert(0, HERE)
 from planner import DEFAULTS, best_order, plan_variants, split_area  # noqa: E402
 from returns import build_return_graph, longest_return, return_path, robot_graph  # noqa: E402
 from robotlink import RobotLink             # noqa: E402
-from slamkit import SlamkitPoller, clear_map, fetch_map, rle_decode, rle_encode, send_map, write_json  # noqa: E402
+from slamkit import (SlamkitPoller, clear_map, ensure_map_bounds, fetch_map, rle_decode, rle_encode,  # noqa: E402
+                     send_map, set_mapping, write_json)
+MAPPING = {"on": False}                     # Kartieren an? (Autostart schaltet auf "nur lokalisieren")
 
 # Slamkit (Slamware-RPC): auf dem Orange Pi lokal; am PC z. B. SLAMKIT_HOST=192.168.178.182
 SLAMKIT = SlamkitPoller(os.environ.get("SLAMKIT_HOST", "127.0.0.1"),
@@ -65,6 +67,77 @@ def update_current_lines(walls, tracks, pois=None):
     if pois is not None:
         m["pois"] = pois
     write_json(map_path(name), m)
+    return name
+
+
+# Hindernis-Werte wie in pi/mower_base.launch (Stopp/Bremsen ab Front bzw. Heck)
+OBST = {"stop": 0.4, "slow": 1.2, "width": 0.5, "front": 0.265, "rear": 0.365, "dock_zone": 1.0}
+
+
+def scan_status():
+    """Lidar-Punkte (Roboterrahmen: x vorn, y links) und freier Weg vorn/hinten – dieselbe Rechnung
+    wie mower_base_node (pi/obstacle.py). Dazu, falls frisch, was mower_base_node gerade tut."""
+    import math
+    import struct
+    sys.path.insert(0, os.path.join(os.path.dirname(HERE), "pi"))
+    import obstacle
+    from slamkit import RpcSession
+    with RpcSession(SLAMKIT.host, SLAMKIT.port, timeout=2) as r:
+        s = r.call("getlaserscan")
+        docks = r.call("gethomedocks")
+    if not isinstance(s, dict) or s.get("code") != 1 or not s.get("laser_points"):
+        raise RuntimeError("kein Lidar-Scan (Slamkit schläft oder aus)")
+    raw = rle_decode(s["laser_points"])
+    pts = []
+    for o in range(0, len(raw) - 11, 12):
+        d, a, ok = struct.unpack_from("<ffB", raw, o)
+        if ok and 0.05 < d < 40:
+            pts.append((d * math.cos(a), d * math.sin(a)))      # Winkel gegen den Uhrzeigersinn
+    out = {"pose": {k: s.get(k) for k in ("x", "y", "yaw")}, "points": [[round(x, 3), round(y, 3)] for x, y in pts],
+           "params": OBST}
+    near = [math.hypot(s["x"] - d["pose"]["x"], s["y"] - d["pose"]["y"]) for d in (docks if isinstance(docks, list) else [])]
+    out["dock_dist"] = round(min(near), 2) if near else None
+    out["enabled"] = not (near and min(near) < OBST["dock_zone"])     # wie obstacle_node
+    look = OBST["slow"] + max(OBST["front"], OBST["rear"]) + 0.5
+    for key, v in (("front", 0.3), ("rear", -0.3)):
+        free = obstacle.free_distance(pts, v, 0.0, OBST["width"], OBST["front"], OBST["rear"], look=look)
+        out[key] = {"free": None if free == math.inf else round(free, 2),
+                    "factor": round(obstacle.speed_factor(free, OBST["stop"], OBST["slow"]), 2)}
+    f = os.path.join(MAPS, ".obstacle.json")                   # aktueller Eingriff von mower_base_node
+    if os.path.exists(f):
+        try:
+            a = json.load(open(f, encoding="utf-8"))
+            if time.time() - a.get("t", 0) < 1.5:
+                out["active"] = a
+        except ValueError:
+            pass
+    return out
+
+
+def project_bounds(proj):
+    """Bereich (Kartenkoordinaten), den die Slamkit-Karte für dieses Projekt abdecken soll."""
+    from planner import DEFAULTS
+    d = proj.get("dock_in_map") or {"x": 0, "y": 0}
+    pts = [(0.0, 0.0)] + [tuple(p) for a in proj.get("areas", []) for p in a["boundary"]] \
+        + [tuple(p) for t in proj.get("transits", []) for p in t.get("points", [])]
+    mg = (proj.get("settings") or {}).get("map_margin")
+    mg = DEFAULTS["map_margin"] if mg is None else float(mg)
+    xs, ys = [p[0] + d["x"] for p in pts], [p[1] + d["y"] for p in pts]
+    return min(xs) - mg, min(ys) - mg, max(xs) + mg, max(ys) + mg
+
+
+def save_current_from_slamkit():
+    """Den ganzen Slamkit-Stand (Raster, Station, Wände, Spuren, POIs) in die Startkarte schreiben;
+    gibt es keine, eine neue anlegen."""
+    name = None
+    if os.path.exists(CURRENT_MAP):
+        name = json.load(open(CURRENT_MAP, encoding="utf-8")).get("name")
+    if not name:
+        name = "Karte " + time.strftime("%Y-%m-%d %H-%M")
+    m = fetch_map(SLAMKIT.host, SLAMKIT.port)
+    m["saved"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    write_json(map_path(name), m)
+    set_current_map(name)
     return name
 
 
@@ -113,6 +186,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(404, {"error": "nicht gefunden"})
             self.send(200, res)
         except (ValueError, KeyError, RuntimeError, ConnectionError, OSError) as e:
+            print(f"FEHLER {self.path}: {type(e).__name__}: {e}", flush=True)
             self.send(400, {"error": str(e)})
         except Exception as e:  # noqa: BLE001
             traceback.print_exc()
@@ -121,7 +195,14 @@ class Handler(BaseHTTPRequestHandler):
     # ── Routen ────────────────────────────────────────────────────────────────
     def route(self, method, path):
         if path == "/api/slamkit" and method == "GET":
-            return SLAMKIT.status()
+            st = SLAMKIT.status()
+            f = os.path.join(MAPS, ".lidar_state.json")            # lidar_sleep_node
+            if os.path.exists(f):
+                try:
+                    st["lidar"] = json.load(open(f, encoding="utf-8"))
+                except ValueError:
+                    pass
+            return st
         if path == "/api/slamkit/map" and method == "GET":          # Karte zum Anzeigen
             import base64
             m = fetch_map(SLAMKIT.host, SLAMKIT.port)
@@ -136,6 +217,7 @@ class Handler(BaseHTTPRequestHandler):
             cur = json.load(open(CURRENT_MAP, encoding="utf-8")) if os.path.exists(CURRENT_MAP) else {"name": None}
             pose = SLAMKIT.pose_file
             cur["last_pose"] = json.load(open(pose, encoding="utf-8")) if os.path.exists(pose) else None
+            cur["mapping"] = MAPPING["on"]
             return cur
         if path == "/api/slamkit/lines/pull" and method == "POST":  # Wände/Spuren → Flächen/Wege
             import mapsync
@@ -166,6 +248,8 @@ class Handler(BaseHTTPRequestHandler):
             from slamkit import RpcSession
             proj = self.body()["project"]
             walls, tracks, nw, nt = mapsync.lines_from_project(proj)
+            log = []
+            grown = ensure_map_bounds(SLAMKIT.host, SLAMKIT.port, *project_bounds(proj), log)
             with RpcSession(SLAMKIT.host, SLAMKIT.port) as r:
                 mapsync.write_lines(r, mapsync.WALL, walls)
                 mapsync.write_lines(r, mapsync.TRACK, tracks)
@@ -173,9 +257,14 @@ class Handler(BaseHTTPRequestHandler):
                 res = r.call("setpois", {"payload": pois})
                 if not isinstance(res, dict) or res.get("code") != 1:
                     raise RuntimeError(f"setpois: {res}")
-            cur = update_current_lines(walls, tracks, pois)
+            cur = save_current_from_slamkit()                       # Startkarte = genau dieser Stand
             ours = sum(1 for p in pois.values() if p["metadata"].get("group") == mapsync.GROUP)
-            return {"ok": True, "walls": nw, "tracks": nt, "pois": ours, "map": cur}
+            return {"ok": True, "walls": nw, "tracks": nt, "pois": ours, "map": cur, "grown": grown, "log": log}
+        if path == "/api/slamkit/mapping" and method == "POST":     # Kartieren an/aus
+            on = bool(self.body()["on"])
+            set_mapping(SLAMKIT.host, SLAMKIT.port, on)
+            MAPPING["on"] = on
+            return {"on": on, "map": None if on else save_current_from_slamkit()}
         if path == "/api/stcm/import" and method == "POST":         # SlamkitStudio-Karte übernehmen
             import base64
             import mapsync
@@ -189,6 +278,8 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": True, "name": b["name"], "warnings": warn, "docks": len(m["home_docks"]),
                     "walls": len(mapsync.segs_from_b64(m["walls"])), "tracks": len(mapsync.segs_from_b64(m["tracks"])), "pois": len(m["pois"]),
                     "size_m": [round(m["dimension_x"] * m["resolution"], 2), round(m["dimension_y"] * m["resolution"], 2)]}
+        if path == "/api/slamkit/scan" and method == "GET":         # Lidar + Fahrschlauch vorn/hinten
+            return scan_status()
         if path == "/api/slamkit/homedocks" and method == "GET":    # Ladestationen im Slamkit (nur lesen)
             from slamkit import RpcSession
             with RpcSession(SLAMKIT.host, SLAMKIT.port) as r:
@@ -204,8 +295,7 @@ class Handler(BaseHTTPRequestHandler):
             m = fetch_map(SLAMKIT.host, SLAMKIT.port)
             m["saved"] = time.strftime("%Y-%m-%d %H:%M:%S")
             os.makedirs(MAPS, exist_ok=True)
-            json.dump(m, open(p, "w", encoding="utf-8"))
-            set_current_map(name)                                   # das ist jetzt die Karte im Slamkit
+            json.dump(m, open(p, "w", encoding="utf-8"))            # nur Sicherung – Startkarte bleibt
             return {"ok": True, "name": name, "size_m": [round(m["dimension_x"] * m["resolution"], 2),
                                                          round(m["dimension_y"] * m["resolution"], 2)]}
         if path.startswith("/api/slamkit/maps/"):                   # einzelne gesicherte Karte
@@ -220,13 +310,31 @@ class Handler(BaseHTTPRequestHandler):
                 cells = base64.b64decode(b["cells"])
                 if len(cells) != b["dimension_x"] * b["dimension_y"]:
                     raise ValueError("Kartengröße passt nicht zu den Zellen")
-                m = {k: b[k] for k in ("dimension_x", "dimension_y", "real_x", "real_y", "resolution")}
+                m = {}
+                src = b.get("edited_from")                          # Station, Wände, Spuren, POIs mitnehmen
+                for f in (src, path[len("/api/slamkit/maps/"):]):
+                    if f and os.path.exists(map_path(f)):
+                        old = json.load(open(map_path(f), encoding="utf-8"))
+                        m = {k: v for k, v in old.items() if k in ("home_docks", "walls", "tracks", "pois")}
+                        break
+                m.update({k: b[k] for k in ("dimension_x", "dimension_y", "real_x", "real_y", "resolution")})
                 m["map_data"] = rle_encode(cells)
                 m["saved"] = time.strftime("%Y-%m-%d %H:%M:%S")
                 m["edited_from"] = b.get("edited_from")
                 os.makedirs(MAPS, exist_ok=True)
                 json.dump(m, open(p, "w", encoding="utf-8"))
                 return {"ok": True}
+        if path == "/api/slamkit/map/live" and method == "POST":    # bearbeitete Karte ins Slamkit
+            import base64
+            b = self.body()
+            cells = base64.b64decode(b["cells"])
+            if len(cells) != b["dimension_x"] * b["dimension_y"]:
+                raise ValueError("Kartengröße passt nicht zu den Zellen")
+            from slamkit import frame_map, put_map_keep_pose
+            m = {k: b[k] for k in ("dimension_x", "dimension_y", "real_x", "real_y", "resolution")}
+            m["map_data"] = rle_encode(cells)
+            put_map_keep_pose(SLAMKIT.host, SLAMKIT.port, frame_map(m))    # Rahmen bleibt, Eckpunkte neu
+            return {"ok": True, "map": save_current_from_slamkit()}
         if path == "/api/slamkit/map/send" and method == "POST":    # Karte ins Slamkit laden (überschreibt!)
             b = self.body()
             m = json.load(open(map_path(b["name"]), encoding="utf-8"))

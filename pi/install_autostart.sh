@@ -20,6 +20,13 @@ for p in $(pgrep -f '^/usr/bin/python3 server.py 8080'); do kill "$p"; done
 for p in $(pgrep -f '[r]oslaunch|[r]osmaster|[r]oscore'); do kill "$p" 2>/dev/null || true; done
 sleep 2
 
+# lidar_sleep_node darf genau diese Dienste ohne Passwort stoppen/starten (Lidar-Schlaf in der Station)
+cat > /etc/sudoers.d/mower-lidar-sleep <<EOS
+$USER_NAME ALL=(root) NOPASSWD: /bin/systemctl start slamware-bridge, /bin/systemctl stop slamware-bridge, /bin/systemctl stop slamwared, /usr/bin/systemctl start slamware-bridge, /usr/bin/systemctl stop slamware-bridge, /usr/bin/systemctl stop slamwared
+EOS
+chmod 440 /etc/sudoers.d/mower-lidar-sleep
+visudo -cf /etc/sudoers.d/mower-lidar-sleep || { rm -f /etc/sudoers.d/mower-lidar-sleep; echo "sudoers-Regel fehlerhaft – entfernt"; exit 1; }
+
 for u in $UNITS; do
   install -m 644 "$DIR/$u.service" /etc/systemd/system/
 done

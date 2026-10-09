@@ -12,6 +12,8 @@ const KIND_STYLE = {
   transfer:  { c: '#d98a1c', dash: [6, 4] },
   transit:   { c: '#8a5a2b', dash: [8, 4] },
   transit_unverified: { c: '#d0352b', dash: [4, 4] },
+  undock:    { c: '#c2185b', dash: [3, 3] },          // rückwärts aus der Station
+  dock:      { c: '#c2185b', dash: [] },               // vorwärts in die Station
 };
 const MODE_HINT = {
   view: 'Ziehen = verschieben, Mausrad = zoomen, Klick = auswählen',
@@ -110,6 +112,8 @@ function fitView() {
   for (const a of S.project.areas) pts.push(...a.boundary);
   for (const t of S.project.transits) pts.push(...t.points);
   if (pts.length < 2) { pts.push([-5, -5], [5, 5]); }
+  const mb = typeof mapBounds === 'function' ? mapBounds() : null;   // gestrichelte Kartengröße mit anzeigen
+  if (mb) pts.push([mb[0], mb[1]], [mb[2], mb[3]]);
   const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
   const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
   const w = cv.clientWidth, h = cv.clientHeight, m = 40;
@@ -376,6 +380,7 @@ function draw() {
   }
 
   drawSim();
+  drawObstacles();
   drawMeStroke();
 
   if (S.ret && S.mode === 'return') {                   // getesteter Rückweg
@@ -1158,7 +1163,9 @@ $('btnRobSend').onclick = () => busy($('btnRobSend'), async () => {
 // Zellen: 0 = unbekannt (durchsichtig), 1..127 = frei (hell), 128..255 = belegt (dunkel).
 // Daten kommen zeilenweise (Y außen ab real_y, X innen ab real_x); Bildzeile 0 = größtes Y.
 S.slamMap = null;
-function buildMapImage(m) {
+// Farben: frei weiß (Hintergrund) bzw. kräftig orange (Bearbeiten), belegt fast schwarz
+const MAP_FREE = 'rgba(255,255,255,0.59)', MAP_FREE_EDIT = 'rgba(255,120,0,0.85)', MAP_OCC = 'rgba(25,25,25,0.9)';
+function buildMapImage(m, edit = false) {
   const raw = Uint8Array.from(atob(m.cells), c => c.charCodeAt(0));
   const w = m.dimension_x, h = m.dimension_y, cv2 = document.createElement('canvas');
   cv2.width = w; cv2.height = h;
@@ -1166,7 +1173,8 @@ function buildMapImage(m) {
   for (let i = 0; i < w; i++) for (let j = 0; j < h; j++) {
     const v = raw[j * w + i], o = ((h - 1 - j) * w + i) * 4;
     if (v === 0) continue;                                     // unbekannt: durchsichtig
-    if (v < 128) { img.data[o] = img.data[o + 1] = img.data[o + 2] = 255; img.data[o + 3] = 150; }
+    if (v < 128 && edit) { img.data[o] = 255; img.data[o + 1] = 120; img.data[o + 2] = 0; img.data[o + 3] = 217; }
+    else if (v < 128) { img.data[o] = img.data[o + 1] = img.data[o + 2] = 255; img.data[o + 3] = 150; }
     else { img.data[o] = img.data[o + 1] = img.data[o + 2] = 25; img.data[o + 3] = 230; }
   }
   c2.putImageData(img, 0, 0);
@@ -1178,10 +1186,34 @@ function paintCell(m, i, j, v) {
   const y = m.dimension_y - 1 - j;
   m.c2.clearRect(i, y, 1, 1);
   if (v === 0) return;
-  m.c2.fillStyle = v < 128 ? 'rgba(255,255,255,0.59)' : 'rgba(25,25,25,0.9)';
+  m.c2.fillStyle = v >= 128 ? MAP_OCC : S.mapEdit ? MAP_FREE_EDIT : MAP_FREE;
   m.c2.fillRect(i, y, 1, 1);
 }
+/** Kartengröße beim Upload (Planer-Koordinaten): Flächen, Wege, Station + Rand, mindestens die jetzige Karte. */
+function mapBounds() {
+  const P = S.project, pts = [[0, 0], ...P.areas.flatMap(a => a.boundary), ...P.transits.flatMap(t => t.points)];
+  if (pts.length < 2) return null;
+  const mg = setting('map_margin') ?? 2;
+  let x0 = Math.min(...pts.map(p => p[0])) - mg, y0 = Math.min(...pts.map(p => p[1])) - mg;
+  let x1 = Math.max(...pts.map(p => p[0])) + mg, y1 = Math.max(...pts.map(p => p[1])) + mg;
+  const m = S.slamMap, d = P.dock_in_map || { x: 0, y: 0 };
+  if (m) {
+    x0 = Math.min(x0, m.real_x - d.x); y0 = Math.min(y0, m.real_y - d.y);
+    x1 = Math.max(x1, m.real_x + m.dimension_x * m.resolution - d.x); y1 = Math.max(y1, m.real_y + m.dimension_y * m.resolution - d.y);
+  }
+  return [x0, y0, x1, y1];
+}
+function drawMapBounds() {
+  const b = mapBounds(); if (!b) return;
+  const [sx0, sy1] = W2S(b[0], b[3]), [sx1, sy0] = W2S(b[2], b[1]);
+  ctx.save(); ctx.setLineDash([10, 6]); ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(120,120,120,.8)';
+  ctx.strokeRect(sx0, sy1, sx1 - sx0, sy0 - sy1);
+  ctx.setLineDash([]); ctx.fillStyle = 'rgba(90,90,90,.9)'; ctx.font = '11px system-ui';
+  ctx.fillText(`Slamkit-Karte beim Upload: ${(b[2] - b[0]).toFixed(1)} × ${(b[3] - b[1]).toFixed(1)} m`, sx0 + 4, sy1 - 5);
+  ctx.restore();
+}
 function drawSlamMap() {
+  drawMapBounds();
   const m = S.slamMap;
   if (!m || !$('mapShow').checked) return;
   const d = S.project.dock_in_map || { x: 0, y: 0 };
@@ -1204,6 +1236,10 @@ async function loadSlamMap(quiet) {
 async function refreshMapList() {
   try {
     const c = await api('GET', '/api/slamkit/current');
+    S.mapping = !!c.mapping;
+    $('btnMapping').textContent = S.mapping ? 'Kartieren beenden (Karte sichern)' : 'Kartieren starten';
+    $('btnMapping').classList.toggle('danger', S.mapping);
+    $('mappingInfo').textContent = S.mapping ? 'Kartiert – Roboter durch die Flächen fahren' : '';
     $('mapCurrent').textContent = c.name ? `Im Slamkit: „${c.name}“ – wird beim Start automatisch geladen`
       : 'Im Slamkit: neue, noch nicht gesicherte Karte – beim Start wird nichts geladen';
   } catch { /* Server alt */ }
@@ -1219,18 +1255,18 @@ $('btnMapSave').onclick = () => busy($('btnMapSave'), async () => {
   const base = ($('projName').value.trim() || 'Karte').replace(/[^\w\- äöüÄÖÜß.]/g, '');
   const name = `${base} ${new Date().toLocaleString('de-DE').replace(/[,:]/g, '-').replace(/\s+/g, ' ')}`;
   const r = await api('POST', '/api/slamkit/map/save', { name });
-  toast(`Karte gesichert: „${r.name}“ (${r.size_m[0]} × ${r.size_m[1]} m)`);
+  toast(`Sicherung angelegt: „${r.name}“ (${r.size_m[0]} × ${r.size_m[1]} m)`);
   refreshMapList();
 });
 $('btnMapSend').onclick = () => busy($('btnMapSend'), async () => {
   const name = $('mapList').value;
   if (!name) return toast('Keine gesicherte Karte ausgewählt', true);
   const d = S.project.dock_in_map;
-  if (!confirm(`Karte „${name}“ ins Slamkit laden?\n\nDie aktuelle Karte im Slamkit wird ÜBERSCHRIEBEN. Danach lokalisiert `
+  if (!confirm(`Sicherung „${name}“ wiederherstellen?\n\nDie aktuelle Karte im Slamkit wird ÜBERSCHRIEBEN. Danach lokalisiert `
     + `sich der Roboter neu – er sollte dafür in der Station stehen` + (d ? '.' : ' (Station ist nicht eingemessen, es wird (0, 0) angenommen).'))) return;
   toast('Karte wird gesendet, Roboter lokalisiert sich … (bis 1 Minute)', false, 60000);
   const r = await api('POST', '/api/slamkit/map/send', { name, x: d ? d.x : 0, y: d ? d.y : 0, yaw: d ? d.yaw || 0 : 0 });
-  toast(`Karte gesendet. Lokalisierungsqualität: ${r.quality}`, !(r.quality >= 50), 8000); refreshMapList();
+  toast(`Sicherung geladen. Lokalisierungsqualität: ${r.quality}`, !(r.quality >= 50), 8000); refreshMapList();
   loadSlamMap(true);
 });
 // ── Karte von Hand bearbeiten ───────────────────────────────────────────────
@@ -1302,21 +1338,24 @@ function drawMeStroke() {                // Vorschau der Linie
   const [x0, y0] = W2S(...st.a), [x1, y1] = W2S(...st.b);
   ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1);
   ctx.lineWidth = Math.max(1, +$('meSize').value * S.slamMap.resolution * S.view.scale);
-  ctx.strokeStyle = meVal() >= 128 ? 'rgba(25,25,25,.7)' : meVal() ? 'rgba(255,255,255,.8)' : 'rgba(200,60,60,.5)';
+  ctx.strokeStyle = meVal() >= 128 ? 'rgba(25,25,25,.7)' : meVal() ? 'rgba(255,120,0,.8)' : 'rgba(200,60,60,.5)';
   ctx.lineCap = 'square'; ctx.stroke(); ctx.lineCap = 'butt';
   const L = Math.hypot(st.b[0] - st.a[0], st.b[1] - st.a[1]);
   ctx.fillStyle = css('--text'); ctx.font = '12px system-ui'; ctx.fillText(`${L.toFixed(2)} m`, x1 + 8, y1 - 8);
 }
-async function meOpen() {
-  const name = $('mapList').value;
-  if (!name) return toast('Erst eine Karte sichern und auswählen', true);
+function meDimInfo() {
+  const m = S.slamMap; if (!m) return;
+  $('meDim').textContent = `Karte ${m.dimension_x} × ${m.dimension_y} Zellen = ${(m.dimension_x * m.resolution).toFixed(1)} × `
+    + `${(m.dimension_y * m.resolution).toFixed(1)} m, von (${m.real_x.toFixed(2)}, ${m.real_y.toFixed(2)})`;
+}
+async function meOpen() {                // bearbeitet wird immer die aktuelle Karte im Slamkit
   if (S.mapEdit && S.mapEdit.dirty && !confirm('Ungespeicherte Kartenänderungen verwerfen?')) return;
-  S.slamMap = buildMapImage(await api('GET', '/api/slamkit/maps/' + encodeURIComponent(name)));
-  S.mapEdit = { name, hist: [], dirty: false };
-  $('meName').value = /bearbeitet$/.test(name) ? name : `${name} bearbeitet`;
-  $('mapShow').checked = true; $('mapEditBox').hidden = false; meSizeInfo();
+  S.mapEdit = null;
+  S.slamMap = buildMapImage(await api('GET', '/api/slamkit/map'), true);
+  S.mapEdit = { hist: [], dirty: false };
+  $('mapShow').checked = true; $('mapEditBox').hidden = false; meSizeInfo(); meDimInfo();
   setMode('mapedit');
-  toast(`Karte „${name}“ wird bearbeitet. Gesendet wird sie erst mit „Zum Slamkit senden“.`, false, 5000);
+  toast('Aktuelle Slamkit-Karte wird bearbeitet. „Speichern“ schreibt sie ins Slamkit.', false, 5000);
 }
 function meClose(force) {
   if (!S.mapEdit) return true;
@@ -1327,17 +1366,15 @@ function meClose(force) {
   return true;
 }
 async function meSave() {
-  const name = $('meName').value.trim(), m = S.slamMap;
-  if (!name) return toast('Bitte einen Namen eingeben', true);
-  const exists = [...$('mapList').options].some(o => o.value === name);
-  if (exists && name !== S.mapEdit.name && !confirm(`Karte „${name}“ gibt es schon. Überschreiben?`)) return;
+  const m = S.slamMap;
+  if (S.mapping && !confirm('Das Slamkit kartiert gerade – es kann deine Änderungen beim Weiterfahren überschreiben. Trotzdem speichern?')) return;
   let bin = ''; for (let k = 0; k < m.raw.length; k += 0x8000) bin += String.fromCharCode.apply(null, m.raw.subarray(k, k + 0x8000));
-  await api('PUT', '/api/slamkit/maps/' + encodeURIComponent(name), {
+  const r = await api('POST', '/api/slamkit/map/live', {
     dimension_x: m.dimension_x, dimension_y: m.dimension_y, real_x: m.real_x, real_y: m.real_y,
-    resolution: m.resolution, cells: btoa(bin), edited_from: S.mapEdit.name });
-  S.mapEdit.name = name; S.mapEdit.dirty = false;
-  await refreshMapList(); $('mapList').value = name;
-  toast(`Karte „${name}“ gespeichert`);
+    resolution: m.resolution, cells: btoa(bin) });
+  S.mapEdit.dirty = false;
+  refreshMapList();
+  toast(`Ins Slamkit geschrieben und als Startkarte „${r.map}“ gesichert`);
 }
 $('btnMapEdit').onclick = () => busy($('btnMapEdit'), meOpen);
 // ── Flächen ↔ virtuelle Wände/Spuren im Slamkit ─────────────────────────────
@@ -1353,18 +1390,13 @@ async function linesPull(source) {
     + ' – Strg+Z macht es rückgängig', !!r.warnings.length, 8000);
 }
 $('btnLinesPull').onclick = () => busy($('btnLinesPull'), () => linesPull(null));
-$('btnLinesPullMap').onclick = () => busy($('btnLinesPullMap'), () => {
-  const name = $('mapList').value;
-  if (!name) return toast('Keine gesicherte Karte ausgewählt', true);
-  return linesPull(name);
-});
 $('btnLinesPush').onclick = () => busy($('btnLinesPush'), async () => {
   const P = S.project;
   if (!P.dock_in_map && !confirm('Station ist nicht eingemessen – Kartenursprung (0, 0) als Station annehmen?')) return;
-  if (!confirm(`${P.areas.length} Flächen und ${P.transits.length} Wege als virtuelle Wände/Spuren ins Slamkit schreiben?\n\n`
-    + 'Alle dortigen virtuellen Wände und Spuren werden ERSETZT. In SlamkitStudio Gezeichnetes vorher mit „Download Slamkit“ übernehmen.')) return;
   const r = await api('POST', '/api/slamkit/lines/push', { project: P });
-  toast(`Ins Slamkit geschrieben: ${r.walls} Wandstücke, ${r.tracks} Spurstücke, ${r.pois} POIs (Namen, Einstellungen, Zeitplan)` + (r.map ? ` (auch in Karte „${r.map}“)` : ''));
+  toast(`Ins Slamkit geschrieben: ${r.walls} Wandstücke, ${r.tracks} Spurstücke, ${r.pois} POIs (Namen, Einstellungen, Zeitplan)`
+    + ` · ${r.log.join(' · ')} · gesichert als Startkarte „${r.map}“`, false, 8000);
+  refreshMapList(); loadSlamMap(true);
 });
 $('btnStcm').onclick = () => $('stcmFile').click();
 $('stcmFile').addEventListener('change', () => busy($('btnStcm'), async () => {
@@ -1379,6 +1411,17 @@ $('stcmFile').addEventListener('change', () => busy($('btnStcm'), async () => {
   toast(`STCM übernommen: „${name}“ ${r.size_m[0]} × ${r.size_m[1]} m, ${r.docks} Ladestation(en), ${r.walls} Wand-, ${r.tracks} Spurstücke, ${r.pois} POIs`
     + (r.warnings.length ? ' · ' + r.warnings.join(' · ') : '') + '. Flächen daraus: „Flächen ← gewählte Karte“.', !!r.warnings.length, 9000);
 }));
+
+$('btnMapping').onclick = () => busy($('btnMapping'), async () => {
+  const on = !S.mapping;
+  if (on && !confirm('Kartieren starten?\n\nDie vorhandene Karte bleibt und wächst, während der Roboter fährt. Danach '
+    + '„Kartieren beenden“ – die Karte wird dann als Startkarte gesichert.')) return;
+  const r = await api('POST', '/api/slamkit/mapping', { on });
+  toast(on ? 'Kartieren läuft – Karte als Hintergrund wird alle 5 s aktualisiert' : `Kartieren beendet, gesichert als „${r.map}“`, false, 6000);
+  if (on && !$('mapShow').checked) { $('mapShow').checked = true; store.set('mapShow', '1'); }
+  await refreshMapList(); loadSlamMap(true);
+});
+setInterval(() => { if (S.mapping && $('mapShow').checked) loadSlamMap(true); }, 5000);
 
 $('btnMapClear').onclick = () => busy($('btnMapClear'), async () => {
   if (!confirm('Karte im Slamkit LÖSCHEN und neu kartieren?\n\nDie aktuelle Karte im Slamkit geht verloren (gesicherte Karten im '
@@ -1416,6 +1459,56 @@ function drawRobot() {
   ctx.fillStyle = '#1565c0'; ctx.font = '600 11px system-ui';
   ctx.fillText(calibrated ? 'Roboter' : 'Roboter (Station nicht eingemessen)', sx + r + 6, sy - r);
 }
+// ── Hinderniserkennung: Lidar-Punkte, Fahrschlauch vorn/hinten, STOPP-Anzeige ─────
+S.scan = null;
+const OBST_COL = f => f <= 0 ? '#d0352b' : f < 1 ? '#e08a00' : '#2f9a4f';
+function drawObstacles() {
+  const sc = S.scan, sk = S.sk;
+  if (!$('obstShow').checked) return;
+  if (!sc || !sk || !sk.online || !sc.pose || sc.pose.x == null) return;
+  const [rx, ry] = mapToPlan(sc.pose), yaw = sc.pose.yaw, c = Math.cos(yaw), s = Math.sin(yaw);
+  const W = (x, y) => W2S(rx + c * x - s * y, ry + s * x + c * y);   // Roboterrahmen → Bildschirm
+  // Fahrschläuche: vorn ab Front, hinten ab Heck, jeweils bis zur Bremsgrenze; Linie = Stoppgrenze
+  const P = sc.params, half = P.width / 2;
+  for (const [key, sg, off] of [['front', 1, P.front], ['rear', -1, P.rear]]) {
+    const st = sc[key], act = sc.active && (sc.active.dir === 'vor') === (sg > 0);
+    const col = sc.enabled === false ? '#9a9a9a' : OBST_COL(act ? sc.active.factor : st.factor);   // grau = aus (Station)
+    const box = [[off, -half], [off + P.slow, -half], [off + P.slow, half], [off, half]].map(([x, y]) => W(sg * x, y));
+    ctx.beginPath(); box.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.closePath();
+    ctx.globalAlpha = act ? 0.28 : 0.12; ctx.fillStyle = col; ctx.fill(); ctx.globalAlpha = 1;
+    ctx.lineWidth = act ? 2.5 : 1; ctx.strokeStyle = col; ctx.setLineDash(act ? [] : [4, 3]); ctx.stroke(); ctx.setLineDash([]);
+    const [a1, a2] = [W(sg * (off + P.stop), -half), W(sg * (off + P.stop), half)];
+    ctx.beginPath(); ctx.moveTo(...a1); ctx.lineTo(...a2); ctx.lineWidth = 2; ctx.strokeStyle = '#d0352b'; ctx.stroke();
+  }
+  ctx.fillStyle = 'rgba(208,53,43,.85)';                                   // Lidar-Punkte
+  for (const [x, y] of sc.points) { const [px, py] = W(x, y); ctx.fillRect(px - 1.5, py - 1.5, 3, 3); }
+}
+function obstText(label, o) {
+  if (!o) return '';
+  if (o.factor <= 0) return `${label} STOPP ${o.free ?? 0} m`;
+  return o.free == null ? `${label} frei` : `${label} ${o.factor < 1 ? 'bremst' : 'frei'} ${o.free} m`;
+}
+async function pollScan() {
+  const el = $('obstStatus');
+  if (!$('obstShow').checked || !S.sk || !S.sk.online) { S.scan = null; el.hidden = true; return; }
+  try { S.scan = await api('GET', '/api/slamkit/scan'); } catch { S.scan = null; el.hidden = true; return; }
+  const sc = S.scan, a = sc.active;
+  const fr = a && a.dir === 'vor' ? a : sc.front, re = a && a.dir === 'rück' ? a : sc.rear;
+  el.hidden = false;
+  if (!sc.enabled) {
+    el.className = 'sk off';
+    el.textContent = `Hinderniserkennung aus (Station, ${sc.dock_dist} m)`;
+    redraw(); return;
+  }
+  el.textContent = (a ? (a.dir === 'vor' ? '▲ ' : '▼ ') : '') + `${obstText('Vorn', fr)} · ${obstText('Hinten', re)}`;
+  const worst = a ? a.factor : Math.min(sc.front.factor, sc.rear.factor);
+  el.className = 'sk ' + (a ? (a.factor <= 0 ? 'stop' : a.factor < 1 ? 'weak' : 'on') : (worst <= 0 ? 'weak' : 'on'));
+  redraw();
+}
+setInterval(pollScan, 500);
+try { $('obstShow').checked = store.get('obstShow', '') === '1'; } catch { /* egal */ }
+$('obstShow').addEventListener('change', () => { store.set('obstShow', $('obstShow').checked ? '1' : ''); pollScan(); redraw(); });
+
 async function pollSlamkit() {
   try { S.sk = await api('GET', '/api/slamkit'); } catch { S.sk = null; }
   const el = $('skStatus'), sk = S.sk;
@@ -1425,6 +1518,10 @@ async function pollSlamkit() {
     el.textContent = `Slamkit an · Lokalisierung ${q ?? '–'} %`;
     el.title = `${sk.host} · Position x ${sk.pose.x.toFixed(2)} y ${sk.pose.y.toFixed(2)} m (Slamware-Karte)`
       + (q != null && q < 50 ? ' · Lokalisierung unsicher' : '');
+  } else if (sk?.lidar && sk.lidar.state !== 'wach') {
+    el.className = 'sk weak';
+    el.textContent = { 'schläft': 'Slamkit schläft (Station)', 'aufwachen': 'Slamkit wacht auf …', 'schlafen_gehen': 'Slamkit schläft ein …' }[sk.lidar.state] || 'Slamkit ' + sk.lidar.state;
+    el.title = 'Lidar geschont – wacht auf, sobald gefahren werden soll oder der Roboter die Station verlässt';
   } else {
     el.className = 'sk off'; el.textContent = 'Slamkit aus';
     el.title = sk ? `${sk.host} nicht erreichbar: ${sk.error || ''}` : 'Server nicht erreichbar';

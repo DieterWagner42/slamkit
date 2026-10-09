@@ -23,17 +23,21 @@ Bei "Akku kritisch" wird unabhängig vom Fahrbefehl STOP gesendet.
 Zeitstempel: Empfangszeit auf dem Pi (Direktverbindung, Latenz < 1 ms).
 """
 
+import json
 import math
+import os
 import socket
 import threading
+import time
 
 import rospy
 from geometry_msgs.msg import Quaternion, Twist
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import BatteryState
+from sensor_msgs.msg import BatteryState, LaserScan
 from std_msgs.msg import Bool, Empty, String
 
 import mower_proto as mp
+import obstacle
 
 
 class MowerBase:
@@ -54,9 +58,34 @@ class MowerBase:
         self.pub_crit = rospy.Publisher("/mower/battery_critical", Bool, queue_size=1, latch=True)
         self.pub_status = rospy.Publisher("/mower/status", String, queue_size=2)
         self.pub_chg = rospy.Publisher("/mower/charging", Bool, queue_size=1, latch=True)
+        # In der Station = Ladespannung liegt an (auch wenn der volle Akku keinen Strom mehr zieht).
+        # slamware_ros_bridge reicht das ans Slamkit weiter (Schlafmodus → Lidar steht still).
+        self.pub_docked = rospy.Publisher("/mower/docked", Bool, queue_size=1, latch=True)
+        self.dock_v = float(rospy.get_param("~dock_voltage", 15.0))
+        self.batt_empty_v = float(rospy.get_param("~battery_empty_v", 16.0))   # 5S: 3,2 V/Zelle
+        self.batt_full_v = float(rospy.get_param("~battery_full_v", 21.0))     # 5S: 4,2 V/Zelle
+        self.last_docked = None
         rospy.Subscriber("/mower/cmd_vel", Twist, self.on_cmd, queue_size=1)
         rospy.Subscriber("/mower/cmd_vel_teleop", Twist, self.on_teleop, queue_size=1)
         rospy.Subscriber("/mower/reset_odom", Empty, self.on_reset, queue_size=1)
+        # Lidar-Schlaf (lidar_sleep_node): erst fahren, wenn Slamkit wach und lokalisiert ist.
+        # Ohne lidar_sleep_node (nie eine Nachricht) wird nicht blockiert.
+        self.lidar_ready = None
+        self.pub_wake = rospy.Publisher("/mower/lidar_wake", Bool, queue_size=1)
+        self.last_wake = 0.0
+        rospy.Subscriber("/mower/lidar_ready", Bool, self.on_lidar_ready, queue_size=1)
+        # Hindernisse im Fahrschlauch (obstacle_node → /mower/scan): bremsen, unter stop anhalten.
+        # Ohne Scan-Quelle (nie eine Nachricht) wird nicht eingegriffen; kommt sie, aber veraltet,
+        # wird angehalten (fail-safe).
+        self.obst = {k: float(rospy.get_param("~" + k, d)) for k, d in (
+            ("obstacle_stop", 0.4), ("obstacle_slow", 1.2), ("robot_width", 0.5),
+            ("lidar_front", 0.265), ("lidar_rear", 0.365), ("scan_timeout", 0.6))}
+        self.scan_pts, self.scan_time, self.obst_free = None, 0.0, None
+        self.obst_file = os.path.expanduser("~/slamkit/pathplanner/projects/maps/.obstacle.json")
+        self.obst_written = 0.0
+        rospy.Subscriber("/mower/scan", LaserScan, self.on_scan, queue_size=1)
+        self.obst_enabled = True                           # aus beim Andocken (obstacle_node)
+        rospy.Subscriber("/mower/obstacle_enabled", Bool, lambda m: setattr(self, "obst_enabled", m.data), queue_size=1)
 
         self.lock = threading.Lock()
         self.cmd = (0.0, 0.0)
@@ -81,6 +110,46 @@ class MowerBase:
             self.tele = (msg.linear.x, msg.angular.z)
             self.tele_time = rospy.Time.now()
 
+    def on_scan(self, msg):
+        pts = []
+        a = msg.angle_min
+        for r in msg.ranges:
+            if math.isfinite(r) and msg.range_min <= r <= msg.range_max:
+                pts.append((r * math.cos(a), r * math.sin(a)))
+            a += msg.angle_increment
+        self.scan_pts, self.scan_time = pts, time.time()
+
+    def limit_for_obstacles(self, v, w):
+        """Fahrbefehl an Hindernisse im Fahrschlauch anpassen (Bogen bleibt gleich)."""
+        o = self.obst
+        if self.scan_pts is None or abs(v) < 1e-3 or not self.obst_enabled:   # keine Quelle / Drehen / Andocken
+            self.obst_free = None
+            return v, w
+        if time.time() - self.scan_time > o["scan_timeout"]:
+            rospy.logwarn_throttle(5, "Lidar-Scan veraltet – angehalten")
+            self.obst_free = 0.0
+            return 0.0, 0.0
+        free = obstacle.free_distance(self.scan_pts, v, w, o["robot_width"], o["lidar_front"], o["lidar_rear"],
+                                      look=o["obstacle_slow"] + max(o["lidar_front"], o["lidar_rear"]) + 0.5)
+        self.obst_free = free
+        f = obstacle.speed_factor(free, o["obstacle_stop"], o["obstacle_slow"])
+        if time.time() - self.obst_written > 0.2:          # für die Anzeige im Planer (5 Hz)
+            self.obst_written = time.time()
+            try:
+                tmp = self.obst_file + ".tmp"
+                with open(tmp, "w") as fh:
+                    json.dump({"dir": "vor" if v > 0 else "rück", "free": None if free == math.inf else round(free, 2),
+                               "factor": round(f, 2), "v": round(v, 2), "w": round(w, 2), "t": time.time()}, fh)
+                os.replace(tmp, self.obst_file)
+            except OSError:
+                pass
+        if f < 1.0:
+            rospy.loginfo_throttle(2, f"Hindernis in {free:.2f} m – {'angehalten' if f == 0 else f'Tempo {f:.0%}'}")
+        return v * f, w * f
+
+    def on_lidar_ready(self, msg):
+        self.lidar_ready = msg.data
+
     def on_reset(self, _):
         with self.lock:
             self.reset_pending = True
@@ -96,12 +165,21 @@ class MowerBase:
                 v, w = self.tele if tele_fresh else self.cmd          # Handsteuerung hat Vorrang
                 self.source = "Controller" if tele_fresh else ("Pfad" if fresh else "keine")
                 reset, self.reset_pending = self.reset_pending, False
+            wants = fresh and (abs(v) > 1e-3 or abs(w) > 1e-3)
+            if wants and time.time() - self.last_wake > 1.0:      # Fahrwunsch hält das Slamkit wach
+                self.pub_wake.publish(Bool(True))
+                self.last_wake = time.time()
             if reset:
                 mode, v, w = mp.MODE_RESET_ODOM, 0.0, 0.0
             elif self.crit or not fresh:
                 mode, v, w = mp.MODE_STOP, 0.0, 0.0
+            elif self.lidar_ready is False:                        # Slamkit schläft / wacht auf
+                mode, v, w = mp.MODE_STOP, 0.0, 0.0
+                if wants:
+                    rospy.logwarn_throttle(5, "Slamkit wacht auf – Fahren gesperrt, bis Karte und Position da sind")
             else:
                 mode = mp.MODE_DRIVE
+                v, w = self.limit_for_obstacles(v, w)
             self.seq = (self.seq + 1) & 0xFFFF
             try:
                 self.sock.sendto(mp.pack_cmd(self.seq, mode, v, w), self.teensy)
@@ -165,6 +243,11 @@ class MowerBase:
             self.pub_chg.publish(Bool(chg))
             rospy.loginfo(f"{'Lädt' if chg else 'Lädt nicht'} ({st['chg_v']:.2f} V, {st['chg_a']:.2f} A)")
             self.last_chg = chg
+        docked = st["chg_v"] > self.dock_v
+        if docked != self.last_docked:
+            self.pub_docked.publish(Bool(docked))
+            rospy.loginfo("In der Station" if docked else "Nicht in der Station")
+            self.last_docked = docked
 
         if st["seq"] % 10 == 0:                     # 10 Hz reichen
             b = BatteryState()
@@ -172,6 +255,7 @@ class MowerBase:
             b.voltage = st["batt_v"]
             b.current = -st["batt_a"]
             b.present = bool(st["flags"] & mp.F_INA_OK)
+            b.percentage = max(0.0, min(1.0, (st["batt_v"] - self.batt_empty_v) / (self.batt_full_v - self.batt_empty_v)))
             b.design_capacity = 37.0 / 18.5            # Ah (37 Wh, 5S)
             b.power_supply_technology = BatteryState.POWER_SUPPLY_TECHNOLOGY_LION
             b.power_supply_status = (BatteryState.POWER_SUPPLY_STATUS_CHARGING if chg else
@@ -194,7 +278,9 @@ class MowerBase:
                                           (mp.F_CHARGING, "LÄDT"))
                          if f & bit]
                 self.pub_status.publish(String(
-                    f"{hz} Hz, verloren {r['lost']}, defekt {r['bad']}, Steuerung {self.source}, Akku {st['batt_v']:.2f} V "
+                    f"{hz} Hz, verloren {r['lost']}, defekt {r['bad']}, Steuerung {self.source}"
+                    + (f", Hindernis {self.obst_free:.2f} m" if self.obst_free is not None and self.obst_free < 5 else "")
+                    + f", Akku {st['batt_v']:.2f} V "
                     f"{st['batt_a']:.2f} A, Ladung {st['chg_v']:.2f} V {st['chg_a']:.2f} A, Encoderfehler {st['enc_err_l']}/{st['enc_err_r']}, "
                     f"Lichtschranke {st['lsr_count']} ({st['lsr_period_ms']} ms), {' '.join(names) or 'OK'}"))
             rate.sleep()

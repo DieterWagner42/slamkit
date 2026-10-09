@@ -69,39 +69,47 @@
         <label class="grp">Fahrt</label><span></span><span></span>
         <label>Tempo mähen</label><input data-set="speed_mow" type="number" step="0.05" min="0.05"><span class="unit">m/s</span>
         <label>Tempo fahren</label><input data-set="speed_travel" type="number" step="0.05" min="0.05"><span class="unit">m/s</span>
+        <label title="Kreis um die Station, der nicht gemäht und nicht durchfahren wird (außer beim Aus- und Einfahren)">Schutzkreis Station</label><input data-set="dock_keepout" type="number" step="0.05" min="0" max="2"><span class="unit">m</span>
+        <label title="Der Roboter fährt vorwärts in die Station. Beim Mähbeginn fährt er so weit rückwärts heraus (entlang des Stationspfeils), am Ende von dort vorwärts hinein.">Rückwärts aus Station</label><input data-set="undock_distance" type="number" step="0.1" min="0" max="3"><span class="unit">m</span>
       </div>
     </section>
 
     <section>
       <h2>Slamkit-Karte</h2>
+      <div class="row small" id="mapCurrent"></div>
       <div class="row btns">
         <label class="check"><input type="checkbox" id="mapShow"> als Hintergrund</label>
+        <label class="check" title="Lidar-Punkte, Fahrschlauch vorn/hinten und STOPP-Anzeige"><input type="checkbox" id="obstShow"> Hindernisse anzeigen</label>
         <button id="btnMapLoad">Aktualisieren</button>
-        <button id="btnMapSave">Karte sichern</button>
+        <button id="btnMapEdit" title="Die aktuelle Karte im Slamkit von Hand bearbeiten">Bearbeiten</button>
       </div>
-      <div class="row"><label>Gesichert</label><select id="mapList"></select></div>
-      <div class="row btns"><button id="btnMapEdit" title="Gesicherte Karte von Hand bearbeiten">Bearbeiten</button></div>
       <div id="mapEditBox" hidden>
         <div class="row"><label>Werkzeug</label><div class="seg" id="meTool">
           <button data-v="brush" class="on" title="Pinsel (P)">Pinsel</button><button data-v="line" title="Gerade Linie (L) · Umschalt = waagrecht/senkrecht/45°">Linie</button></div></div>
         <div class="row"><label>Malt</label><div class="seg" id="meVal">
           <button data-v="129" class="on" title="Hindernis / Wand (1)">Wand</button><button data-v="127" title="Radierer: freie Fläche (2)">Frei</button><button data-v="0" title="Unbekannt (3)">Unbekannt</button></div></div>
         <div class="row"><label>Breite</label><input type="number" id="meSize" min="1" max="20" value="1" title="in Zellen"> <span class="small" id="meSizeM"></span></div>
-        <div class="row"><label>Name</label><input id="meName"></div>
-        <div class="row btns"><button id="btnMeUndo" title="Strg+Z">Rückgängig</button><button id="btnMeSave">Speichern</button><button id="btnMeClose">Beenden</button></div>
-      </div>
-      <div class="row small" id="mapCurrent"></div>
-      <div class="row btns">
-        <button id="btnLinesPush" title="Flächen als virtuelle Wände, Wege als virtuelle Spuren ins Slamkit schreiben (ersetzt die dortigen)">Upload Slamkit</button>
-        <button id="btnLinesPull" title="Virtuelle Wände/Spuren aus dem Slamkit als Flächen/Wege übernehmen (z. B. in SlamkitStudio gezeichnet)">Download Slamkit</button>
+        <div class="row small" id="meDim"></div>
+        <div class="row btns"><button id="btnMeUndo" title="Strg+Z">Rückgängig</button><button id="btnMeSave" title="Ins Slamkit schreiben (Roboter behält seine Position) und als Startkarte sichern">Speichern</button><button id="btnMeClose">Beenden</button></div>
       </div>
       <div class="row btns">
-        <button id="btnLinesPullMap" title="Flächen/Wege aus der gewählten gesicherten Karte übernehmen">Flächen ← gewählte Karte</button>
-        <button id="btnStcm" title="Karte aus SlamkitStudio (.stcm) mit Ladestation, Wänden und Spuren übernehmen">STCM importieren …</button>
+        <button id="btnLinesPush" title="Flächen, Wege, Namen, Einstellungen und Zeitplan ins Slamkit schreiben; Karte bei Bedarf auf die gestrichelte Größe erweitern">Upload Slamkit</button>
+        <button id="btnLinesPull" title="Flächen, Wege, Namen, Einstellungen und Zeitplan aus dem Slamkit übernehmen (z. B. in SlamkitStudio gezeichnet)">Download Slamkit</button>
+      </div>
+      <div class="row"><label>Kartenrand</label><input data-set="map_margin" type="number" step="0.5" min="0" max="20" title="Rand um Flächen, Wege und Station für die Kartengröße beim Upload"><span class="unit">m</span></div>
+      <div class="row btns"><button id="btnMapping" title="Kartieren an: die Karte wächst, während der Roboter fährt (z. B. mit dem Controller durch den Garten). Beenden sichert die Karte als Startkarte.">Kartieren starten</button>
+        <span class="small" id="mappingInfo"></span></div>
+      <div class="row btns"><button id="btnMapClear" class="danger" title="Karte im Slamkit löschen und neu kartieren">Neue Karte beginnen …</button></div>
+      <h3>Sicherungen</h3>
+      <div class="row"><select id="mapList"></select></div>
+      <div class="row btns">
+        <button id="btnMapSave" title="Den jetzigen Stand des Slamkit (Karte, Station, Flächen, POIs) als Sicherung ablegen">Sicherung anlegen</button>
+        <button id="btnMapSend" class="danger" title="Die gewählte Sicherung (oder STCM-Import) ins Slamkit laden – ersetzt alles dort, der Roboter lokalisiert sich neu">Sicherung wiederherstellen …</button>
+      </div>
+      <div class="row btns">
+        <button id="btnStcm" title="Karte aus SlamkitStudio (.stcm) mit Ladestation, Wänden, Spuren und POIs als Sicherung übernehmen">STCM importieren …</button>
         <input type="file" id="stcmFile" accept=".stcm" hidden>
       </div>
-      <div class="row btns"><button id="btnMapClear" class="danger" title="Karte im Slamkit löschen und neu kartieren">Neue Karte beginnen …</button></div>
-      <div class="row btns"><button id="btnMapSend" class="danger" title="Überschreibt die Karte im Slamkit und lokalisiert den Roboter neu">Zum Slamkit senden …</button></div>
       <div class="row small" id="mapInfo">Die Karte liegt über die eingemessene Station unter Flächen und Wegen.</div>
     </section>
 
@@ -174,6 +182,7 @@
       <button data-mode="mapedit" id="btnModeMap" hidden title="Slamkit-Karte bearbeiten">▦ Karte</button>
       <span class="sep"></span>
       <span id="skStatus" class="sk off" title="Slamkit (Slamware) – Position des Roboters">Slamkit …</span>
+      <span id="obstStatus" class="sk off" hidden title="Hinderniserkennung: freier Weg ab Front (vorwärts) bzw. Heck (rückwärts). Rot = STOPP, orange = bremst">–</span>
       <button id="btnUndo" title="Strg+Z">↶</button>
       <button id="btnRedo" title="Strg+Y">↷</button>
       <button id="btnFit" title="Alles zeigen (0)">⤢</button>

@@ -190,6 +190,24 @@ def rle_encode(data):
     return base64.b64encode(b"RLE" + bytes([s1, s2]) + struct.pack("<I", n) + bytes(out)).decode()
 
 
+def crop_to_observed(m):
+    """getknownarea meldet oben/rechts 2 Zellen zu viel – Raster auf die äußersten beobachteten Zellen
+    zuschneiden (dort sitzen die Eckpunkte), sonst wächst die Karte bei jedem Lesen/Schreiben."""
+    W, H, res = m["dimension_x"], m["dimension_y"], m["resolution"]
+    raw = rle_decode(m["map_data"])
+    rows = [j for j in range(H) if any(raw[j * W:(j + 1) * W])]
+    if not rows:
+        return m
+    cols = [i for i in range(W) if any(raw[j * W + i] for j in rows)]
+    i0, i1, j0, j1 = cols[0], cols[-1] + 1, rows[0], rows[-1] + 1
+    if (i0, i1, j0, j1) == (0, W, 0, H):
+        return m
+    w = i1 - i0
+    out = b"".join(raw[j * W + i0:j * W + i1] for j in range(j0, j1))
+    return dict(m, dimension_x=w, dimension_y=j1 - j0, real_x=m["real_x"] + i0 * res,
+                real_y=m["real_y"] + j0 * res, map_data=rle_encode(out))
+
+
 def fetch_map(host, port):
     """Aktuelle Belegungskarte holen (nur lesend). map_data bleibt im Originalformat
     (RLE + Base64, zeilenweise: Y außen, X innen) – so lässt sie sich unverändert zurückspielen."""
@@ -197,16 +215,22 @@ def fetch_map(host, port):
         a = r.call("getknownarea", {"kind": 0, "partially": False, "type": 0})
         if not isinstance(a, dict) or a.get("code") != 1:
             raise RuntimeError(f"getknownarea: {a}")
-        m = r.call("getmapdata", {"area": {"x": a["min_x"], "y": a["min_y"],
-                                           "width": a["max_x"] - a["min_x"],
-                                           "height": a["max_y"] - a["min_y"]},
-                                  "kind": 0, "partially": False, "type": 0})
+        # Direkt nach setmapandpose verweigert das Slamkit die Karte kurz ("operation_fail") – nachfragen
+        for attempt in range(40):
+            m = r.call("getmapdata", {"area": {"x": a["min_x"], "y": a["min_y"],
+                                               "width": a["max_x"] - a["min_x"],
+                                               "height": a["max_y"] - a["min_y"]},
+                                      "kind": 0, "partially": False, "type": 0})
+            if isinstance(m, dict) and m.get("code") == 1:
+                break
+            time.sleep(0.25)
+            a = r.call("getknownarea", {"kind": 0, "partially": False, "type": 0})
         if not isinstance(m, dict) or m.get("code") != 1:
             raise RuntimeError(f"getmapdata: {m}")
         docks = r.call("gethomedocks")             # Ladestation(en), z. B. in SlamkitStudio gesetzt
         lines = {u: r.call("getlines", {"usage": u}) for u in ("virtual_wall", "virtual_track")}
         pois = r.call("getpois")
-    out = {k: m[k] for k in ("dimension_x", "dimension_y", "real_x", "real_y", "resolution", "map_data")}
+    out = crop_to_observed({k: m[k] for k in ("dimension_x", "dimension_y", "real_x", "real_y", "resolution", "map_data")})
     out["home_docks"] = docks if isinstance(docks, list) else []
     for key, u in (("walls", "virtual_wall"), ("tracks", "virtual_track")):
         x = lines[u]
@@ -289,3 +313,79 @@ def clear_map(host, port):
             raise RuntimeError("; ".join(log))
         log.append(f"setlocalization false: {r.call('setlocalization', {'value': False})}")
     return {"ok": True, "log": log}
+
+
+MARK = 127      # Eckpunkt: einzelne "freie" Zelle – sonst schneidet das Slamkit unbekannte Ränder ab
+
+
+def frame_map(m, x0=None, y0=None, x1=None, y1=None):
+    """Raster neu rahmen: alte Eckpunkte (einzelne freie Zellen ohne Nachbarn) entfernen, Rahmen =
+    beobachteter Inhalt ∪ gewünschter Bereich (am bestehenden Raster ausgerichtet), dann genau 4 neue
+    Eckpunkte setzen. Ohne Bereich bleibt der jetzige Rahmen. Gibt die neue Karte zurück."""
+    W, H, res = m["dimension_x"], m["dimension_y"], m["resolution"]
+    raw = bytearray(rle_decode(m["map_data"]))
+    for j in range(H):                       # alte Eckpunkte weg
+        for i in range(W):
+            if raw[j * W + i] == MARK and not any(
+                    raw[jj * W + ii] for jj in range(max(0, j - 1), min(H, j + 2))
+                    for ii in range(max(0, i - 1), min(W, i + 2)) if (ii, jj) != (i, j)):
+                raw[j * W + i] = 0
+    rows = [j for j in range(H) if any(raw[j * W:(j + 1) * W])]
+    cols = [i for i in range(W) if any(raw[j * W + i] for j in rows)] if rows else []
+    if x0 is None:                           # jetzigen Rahmen behalten
+        i0, i1, j0, j1 = 0, W, 0, H
+    else:
+        fl = lambda v: math.floor(round(v / res, 6))
+        i0, j0 = fl(x0 - m["real_x"]), fl(y0 - m["real_y"])
+        i1, j1 = fl(x1 - m["real_x"]) + 1, fl(y1 - m["real_y"]) + 1
+        if rows:                             # nie beobachteten Inhalt abschneiden
+            i0, i1, j0, j1 = min(i0, cols[0]), max(i1, cols[-1] + 1), min(j0, rows[0]), max(j1, rows[-1] + 1)
+    w, h = i1 - i0, j1 - j0
+    if w * h > 16_000_000:
+        raise ValueError(f"Karte wäre zu groß: {w} × {h} Zellen")
+    out = bytearray(w * h)
+    for j in range(max(0, j0), min(H, j1)):
+        a, b = max(0, i0), min(W, i1)
+        out[(j - j0) * w + (a - i0):(j - j0) * w + (b - i0)] = raw[j * W + a:j * W + b]
+    for i, j in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+        if out[j * w + i] == 0:
+            out[j * w + i] = MARK
+    return dict(m, dimension_x=w, dimension_y=h, real_x=m["real_x"] + i0 * res, real_y=m["real_y"] + j0 * res,
+                map_data=rle_encode(bytes(out)))
+
+
+def put_map_keep_pose(host, port, m):
+    """Raster ins Slamkit schreiben, Roboter behält seine Position (Station/Wände/POIs bleiben)."""
+    with RpcSession(host, port, timeout=30) as r:
+        pose = r.call("getpose")
+        res_ = r.call("setmapandpose", [
+            {"kind": 0, "map": {"dimension_x": m["dimension_x"], "dimension_y": m["dimension_y"],
+                                "map_data": m["map_data"], "real_x": m["real_x"], "real_y": m["real_y"],
+                                "resolution": m["resolution"], "timestamp": 0, "type": 0},
+             "partially": False, "type": 0},
+            {k: pose.get(k, 0) for k in ("x", "y", "z", "yaw", "pitch", "roll")}])
+    if not isinstance(res_, dict) or res_.get("code") != 1:
+        raise RuntimeError(f"setmapandpose: {res_}")
+
+
+def ensure_map_bounds(host, port, x0, y0, x1, y1, log):
+    """Slamkit-Karte genau auf (x0, y0)–(x1, y1) rahmen (Kartenkoordinaten), beobachteter Inhalt bleibt
+    immer drin. Schreibt nur, wenn sich Rahmen oder Eckpunkte ändern."""
+    m = fetch_map(host, port)
+    n = frame_map(m, x0, y0, x1, y1)
+    res = m["resolution"]
+    if (n["dimension_x"], n["dimension_y"]) == (m["dimension_x"], m["dimension_y"]) and             abs(n["real_x"] - m["real_x"]) < res / 2 and abs(n["real_y"] - m["real_y"]) < res / 2             and n["map_data"] == m["map_data"]:
+        log.append(f"Kartengröße passt ({m['dimension_x'] * res:.1f} × {m['dimension_y'] * res:.1f} m)")
+        return False
+    put_map_keep_pose(host, port, n)
+    log.append(f"Karte gerahmt: {m['dimension_x'] * res:.1f} × {m['dimension_y'] * res:.1f} → "
+               f"{n['dimension_x'] * res:.1f} × {n['dimension_y'] * res:.1f} m")
+    return True
+
+
+def set_mapping(host, port, on):
+    """Kartieren an (Karte wächst beim Fahren) oder aus (nur lokalisieren, Karte fest)."""
+    with RpcSession(host, port) as r:
+        res = r.call("setlocalization", {"value": not on})
+    if not isinstance(res, dict) or res.get("code") != 1:
+        raise RuntimeError(f"setlocalization: {res}")

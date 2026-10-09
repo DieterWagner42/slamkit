@@ -16,7 +16,9 @@ Flächen werden in der vom Projekt (bzw. Benutzer) vorgegebenen Reihenfolge gem�
 Wege zwischen Flächen und Ladestation laufen über die aufgezeichneten Verbindungswege.
 
 Koordinatensystem: Ladestation = Ursprung (0, 0), Achsen parallel zur Slamware-Karte;
-project["dock"]["yaw"] = Ausfahrrichtung (Startrichtung des Plans).
+project["dock"]["yaw"] = Ausfahrrichtung. Der Roboter fährt VORWÄRTS in die Station (steht dort mit
+Blick hinein, also entgegen dem Pfeil): Plan beginnt mit Rückwärtsfahrt um `undock_distance` entlang
+des Pfeils zum Vorplatz, endet mit Drehen am Vorplatz und Vorwärtsfahrt in die Station.
 """
 
 import heapq
@@ -37,6 +39,8 @@ DEFAULTS = {
     "turn_radius": 0.30,      # m, kleinster Kurvenradius bei Wenden
     "headland_laps": 1,       # Randrunden (Randpfade) – Wenden müssen dann eng ausfallen
     "angle_step_deg": 5.0,    # Schrittweite der automatischen Winkelsuche
+    "undock_distance": 0.6,
+    "dock_keepout": 0.45,     # m, Schutzkreis um die Station: wird nicht gemäht/befahren (außer An-/Abfahrt)   # m, rückwärts aus der Station bis zum Vorplatz (und von dort vorwärts hinein)
     "pivot_tol_deg": 15.0,    # Knicke darüber → auf der Stelle drehen (falls nicht abgerundet)
     "fillet_max_deg": 60.0,   # Knicke bis hierhin werden mit Wenderadius abgerundet
     "min_lane": 0.10,         # m, kürzere Bahnstücke werden verworfen
@@ -51,6 +55,7 @@ DEFAULTS = {
     "fill_min_area": 0.02,    # m², kleinere ungemähte Reste werden nicht nachgemäht
     "smooth_tol": 0.06,      # m, Glättung der aufgezeichneten Randspur (Douglas-Peucker)
     "close_tol": 0.5,         # m, Randspur gilt als geschlossen, wenn Anfang–Ende < close_tol
+    "map_margin": 2.0,        # m, Rand um Flächen/Wege/Station für die Slamkit-Kartengröße beim Upload
     "attach_tol": 1.0,        # m, Verbindungsweg-Endpunkt gehört zu Fläche/Station innerhalb dieses Abstands
     "speed_mow": 0.30,        # m/s, nur für Zeitschätzung
     "speed_travel": 0.40,     # m/s
@@ -101,6 +106,8 @@ def clean_area(area, st, warnings):
     for h in area.get("holes", []) or []:
         if len(h) >= 3:
             g = g.difference(Polygon(h).buffer(0))
+    if st.get("dock_keepout", 0) > 0:                  # Station selbst nicht mähen/durchfahren
+        g = g.difference(Point(0.0, 0.0).buffer(st["dock_keepout"], 24))
     g = g.simplify(st["smooth_tol"], preserve_topology=True)
     ps = [orient(p, 1.0) for p in polys(g) if p.area > 0.05]
     if not ps:
@@ -808,16 +815,36 @@ def plan_project(project, variant=0, mow_ids=None, prefix=""):
     if mow_ids is not None:                            # nur diese Flächen mähen (andere nur durchfahren)
         order = [a for a in order if a in set(mow_ids)]
     dock_yaw = float((project.get("dock") or {}).get("yaw") or 0.0)   # Ausfahrrichtung der Station
-    pb = PathBuilder(0.0, 0.0, dock_yaw, math.radians(st["pivot_tol_deg"]))
+    h_in = wrap(dock_yaw + math.pi)                    # Blickrichtung in der Station (vorwärts hinein)
+    ud = max(0.0, float(st["undock_distance"]))
+    apx, apy = ud * math.cos(dock_yaw), ud * math.sin(dock_yaw)      # Vorplatz
+    pb = PathBuilder(0.0, 0.0, h_in, math.radians(st["pivot_tol_deg"]))
+    pb.reverse_to(apx, apy, "undock")                  # rückwärts aus der Station
     node = "dock"
 
     def label(n):
         return "Station" if n == "dock" else planners[n].name
 
+    def near_dock(p):                                  # Punkte bis zum Vorplatz überspringen
+        return math.hypot(p[0], p[1]) <= ud + 0.05
+
     def go(src, dst):
         legs = route(edges, src, dst)
         if legs is None:
             return False
+        legs = [(n, list(p)) for n, p in legs]
+        if src == "dock" and legs:                     # Weg beginnt am Vorplatz, nicht in der Station
+            n0, p0 = legs[0]
+            while len(p0) > 1 and near_dock(p0[0]):
+                p0.pop(0)
+            if n0 == "dock" and len(p0) == 1 and near_dock(p0[0]):
+                p0[0] = (apx, apy)
+            legs[0] = (n0, p0)
+        if dst == "dock" and legs:                     # zum Vorplatz statt in die Station
+            n1, p1 = legs[-1]
+            while p1 and near_dock(p1[-1]):
+                p1.pop()
+            legs[-1] = (n1, p1 + [(apx, apy)])
         travel(pb, legs, planners, st)
         return True
 
@@ -842,7 +869,9 @@ def plan_project(project, variant=0, mow_ids=None, prefix=""):
     if not go(node, "dock"):
         warnings.append(f"FEHLER: kein Verbindungsweg von {label(node)} zurück zur Station – "
                         f"der Plan endet in {label(node)}.")
-    # Andocken selbst (Einfahrt in die Station) übernimmt der Roboter
+    else:                                              # am Vorplatz zur Station drehen, vorwärts hinein
+        pb.pivot_to(h_in, "dock")
+        pb.line_to(0.0, 0.0, "dock", False)
 
     segs = pb.segs
     violations = check_routes(segs, project, areas_g, st, warnings)
@@ -853,6 +882,8 @@ def plan_project(project, variant=0, mow_ids=None, prefix=""):
         "variant": st["variant"],
         "schedule": st["schedule"],
         "frame": "dock",
+        "dock": {"approach": [round(apx, 3), round(apy, 3)], "heading_in": round(h_in, 4),
+                 "undock_distance": ud},
         "settings": st,
         "spacing": st["cut_width"] - st["overlap"],
         "segments": [round_seg(sg) for sg in segs],

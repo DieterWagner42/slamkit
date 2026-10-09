@@ -124,9 +124,12 @@ paths that must work elsewhere.
   at the bottom. (The old "column-major + transpose" claim was an artifact of the broken RLE decoder.)
   Rendering matches the official `map2bmp` formula: `pixel = (uint8_value + 128) % 256`.
   If you touch map decoding, verify against `slamware_sdk_windows_vs19/samples/map2bmp`.
-- Laser angle convention: the robot reports angle increasing CCW in a left-handed system, which
-  is CW in a standard Y-up right-handed frame — `slamkit_viewer.py`'s `build_laser_xy` negates
-  the angle to convert.
+- Laser angle convention: `getlaserscan` returns point angles **CCW relative to the robot heading**,
+  the standard ROS convention. This was verified on 2026-10-09 against the map: without negation the
+  points land on the walls at 0° offset, with negation left and right are swapped. The scan also
+  carries the pose (x, y, yaw). `slamkit_viewer.py`'s `build_laser_xy` still negates the angle. That
+  came from an older reverse-engineering note and is probably wrong; `pi/obstacle_node.py` and the
+  planner do not negate.
 - `.stcm` files (`stcm_upload.py:load_stcm`) are parsed by locating known key names
   (`dimension_height`, `home_dock_pose`) via byte-pattern search rather than a full binary
   schema — see `slamware_sdk_windows_vs19/samples/stcm_parser` for the canonical format if
@@ -142,7 +145,20 @@ Autostart on the Pro uses systemd units from `pi/systemd/`, installed by `sudo p
 `ros-master` (roscore), `slamware-bridge` (roslaunch bridge, then `systemctl restart slamwared`),
 `mower` (mower_base.launch) and `mower-planner` (:8080). The restart is needed because slamwared
 crashes at boot (it starts before the Slamkit USB device exists, with "boost lock_error" SIGABRT) and
-nothing works without it. This replaces the crontab `@reboot start_planner.sh`. `slamkit-autoload` (oneshot, PartOf the bridge) then runs
+nothing works without it. This replaces the crontab `@reboot start_planner.sh`. **Lidar sleep** (`pi/lidar_sleep_node.py`, part of `mower_base.launch`): after 30 s of
+`/mower/docked` it stops slamware-bridge and slamwared, then stops the RPLIDAR A4M1 motor by asserting
+DTR on `/dev/rplidar` with HUPCL off. A drive request (`/mower/lidar_wake`, sent by `mower_base_node`
+for any non-zero command) or leaving the dock starts the bridge again: about 36 s until the map is
+reloaded and the robot localized (`/mower/lidar_ready`). `mower_base_node` refuses to drive while it
+is not ready. Software lidar control inside slamwared does not work here. `hibernate` gets undone by
+its own watchdog, and `lidar.hibernate_time` (set via RoboStudio's `robo.cube_cfg_dat`) never
+triggered, even with on_dock + charging reported by the patched bridge (`pi/bridge_dock_status.py`).
+`/etc/sudoers.d/mower-lidar-sleep` allows exactly start/stop slamware-bridge and stop slamwared.
+Slamkit logs live in `/var/log/slamware/` (root), not in journald. Since 2026-10-09 this is a
+**tmpfs** (fstab), because `slamware_agent` (`agent.service`: Slamtec cloud/MQTT/diagnostics) loops
+on "log file name is empty", writing ~9 MB/s and burning 1.5 cores. The agent is stopped. Planner,
+map, localization, HomeDock and POIs work without it (RPC port 1445 is slamwared). Whether
+RoboStudio needs it is untested. `slamkit-autoload` (oneshot, PartOf the bridge) then runs
 `pathplanner/slamkit_autoload.py`. It loads the "current" map (`projects/maps/.current.json`, set whenever the
 planner saves a map from the Slamkit or sends one to it, cleared by "Neue Karte beginnen" → RPC
 `clearmap` + `setlocalization false`) and relocalizes at `.lastpose.json`. The planner's SlamkitPoller
@@ -154,9 +170,10 @@ Its master address was set on the PC with SixaxisPairTool. `pi/ps3_register.sh` 
 BlueZ device info and a hand-built SDP cache record containing the real DS3 report descriptor: BlueZ
 5.53's own SDP query to the controller fails here ("error updating services: Input/output error"),
 and hid-sony does not replace the descriptor over BT. It also sets `ClassicBondedOnly=false`.
-As of 2026-10-08 the Pro has **no WLAN/BT antenna** attached (U.FL connector). The BT link quality is 0,
-WLAN is at −83 dBm, and the controller only works within a few cm. Suspect the antenna before the software
-when BT or WLAN act flaky. Teleop test without the robot: `~/turtle_test.sh` on the Pro (turtlesim on the
+An MHF4/IPEX4 antenna was fitted on 2026-10-09. WLAN went from −83 to −49 dBm (5 GHz, 325 Mbit/s),
+and the PS3 controller now connects quickly at normal distance. Before that (no antenna) the BT link
+quality was 0 and the controller only worked within a few cm, so when BT or WLAN act flaky, check the
+antenna first. Teleop test without the robot: `~/turtle_test.sh` on the Pro (turtlesim on the
 RDP display :10, relay `/mower/cmd_vel_teleop` → `/turtle1/cmd_vel`). In
 the mower, its single Ethernet port goes to the Teensy (10.42.0.1) and home LAN is WLAN only.
 The old Orange Pi 5 is described below.

@@ -81,6 +81,7 @@ main { flex: 1; position: relative; display: flex; flex-direction: column; min-w
 .sk.on { background: color-mix(in srgb, #2f9a4f 18%, transparent); border-color: #2f9a4f; }
 .sk.weak { background: color-mix(in srgb, #c77d00 18%, transparent); border-color: #c77d00; }
 .sk.off { color: var(--muted); }
+.sk.stop { background: color-mix(in srgb, #d0352b 25%, transparent); border-color: #d0352b; font-weight: 600; }
 /* Rahmen gibt die Größe vor – die Canvas darf ihre Höhe nicht aus der Bildgröße ableiten */
 #cvWrap { flex: 1; position: relative; min-height: 0; }
 #cv { position: absolute; inset: 0; width: 100%; height: 100%; background: var(--canvas); display: block; cursor: crosshair; }
