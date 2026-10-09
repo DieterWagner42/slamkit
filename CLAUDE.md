@@ -67,7 +67,22 @@ sketch constants).
   occupancy map (`fetch_map`, `send_map`, own `rle_decode`/`rle_encode`); saved maps live in
   `pathplanner/projects/maps/` and can be hand-edited in the UI ("▦ Karte" mode: brush/line,
   wall 129 / free 127 / unknown 0). Uploading a map switches the Slamkit to localization-only,
-  so edits persist. `returns.py` builds the return-to-dock graph
+  so edits persist. `mapsync.py` syncs planner areas/transits ↔ Slamkit virtual walls/tracks in both directions. RPC
+  `getlines`/`addlines`/`clearlines {"usage": "virtual_wall"|"virtual_track"}`; `lines` = RLE/Base64 of
+  20-byte records `<x1 y1 x2 y2 f32, id u32>`. The Slamkit reassigns IDs, so polygons are rebuilt
+  from geometry: endpoints within 6 cm join; closed chains become areas, nested chains become holes
+  by parity; track chains become transits. Metadata is matched by IoU / Hausdorff distance. It also
+  parses SlamkitStudio `.stcm` files: 8 layers of `[u32 size incl. itself][u16 n KV][len-prefixed
+  KV][binary]`; grid raw row-major; home dock = name + u8 + 3×f32 + 3 bytes; line = id string +
+  4×f32 + u16. Saved maps carry `home_docks`, `walls`, `tracks` and `pois`, and `send_map` restores them.
+  Areas are rebuilt from walls with `polygonize` (snapped and noded), so shared edges of split areas
+  work; nesting parity marks holes. All non-geometry properties live in Slamkit **POIs**
+  (`metadata.group = "maehplaner"`, JSON in `metadata.mower`): one POI per area (inside it), one per
+  transit, and one "Mähplaner" POI at the station with settings, schedule and dock. So a Slamkit map
+  is self-contained. POI RPC: `getpois` → `{"payload": {name: poi}}`. Write only with
+  `setpois {"payload": {...}}`, which replaces ALL POIs, so foreign POIs are passed through. Careful:
+  `setpois` with the bare dict returns code 1 but deletes all POIs. `addpoi` answers
+  `operation_fail` here. Metadata of ≥ 30 kB round-trips. `returns.py` builds the return-to-dock graph
   (low battery: robot may only drive inside areas or on transits) and holds the reference
   lookup the robot will run. `sim.py` simulates the on-robot rule for lanes
   blocked by unknown obstacles; it is written to be ported to the Teensy. `robotlink.py`
@@ -123,6 +138,17 @@ Main robot computer since 2026-10-08: **Orange Pi 5 Pro** (`ssh orangepi5pro`, u
 `enP4p65s0` 192.168.178.183, WLAN `wlan0` 192.168.178.181; onboard Bluetooth). It runs Slamkit 5.1.1
 (needed `libssl1.0.0` from Ubuntu bionic), the bridge in `~/slamware_ros_bridge`, the planner
 (http://192.168.178.183:8080) and `~/mower_ws`. `./deploy_orangepi.sh` targets it by default.
+Autostart on the Pro uses systemd units from `pi/systemd/`, installed by `sudo pi/install_autostart.sh`:
+`ros-master` (roscore), `slamware-bridge` (roslaunch bridge, then `systemctl restart slamwared`),
+`mower` (mower_base.launch) and `mower-planner` (:8080). The restart is needed because slamwared
+crashes at boot (it starts before the Slamkit USB device exists, with "boost lock_error" SIGABRT) and
+nothing works without it. This replaces the crontab `@reboot start_planner.sh`. `slamkit-autoload` (oneshot, PartOf the bridge) then runs
+`pathplanner/slamkit_autoload.py`. It loads the "current" map (`projects/maps/.current.json`, set whenever the
+planner saves a map from the Slamkit or sends one to it, cleared by "Neue Karte beginnen" → RPC
+`clearmap` + `setlocalization false`) and relocalizes at `.lastpose.json`. The planner's SlamkitPoller
+writes that file whenever quality ≥ 50. `setlocalization true` = localization only (map frozen),
+`false` = keep mapping. Logs:
+`journalctl -u <unit>`.
 The user's PS3 controller (00:19:C1:DE:DF:94) pairs over the onboard Bluetooth without a USB slot.
 Its master address was set on the PC with SixaxisPairTool. `pi/ps3_register.sh` (sudo) writes the
 BlueZ device info and a hand-built SDP cache record containing the real DS3 report descriptor: BlueZ

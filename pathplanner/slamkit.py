@@ -7,11 +7,22 @@ ONLINE_TIMEOUT Sekunden alt. Nur lesende Befehle – am Slamkit wird nichts ver�
 """
 
 import json
+import math
+import os
 import socket
 import threading
 import time
 
 DELIM = b"\n\r\n\r\n"
+
+
+def write_json(path, data):
+    """Atomar schreiben (erst Hilfsdatei, dann umbenennen) – übersteht Stromausfall beim Schreiben."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
 ONLINE_TIMEOUT = 2.0
 
 
@@ -23,6 +34,8 @@ class SlamkitPoller:
         self.quality = None           # 0..100
         self.last_ok = 0.0
         self.error = "noch nicht verbunden"
+        self.pose_file = None         # letzte gut lokalisierte Position hierhin (für den Autostart)
+        self._saved = (None, 0.0)
         self._sock, self._buf, self._rid = None, b"", 0
 
     def start(self):
@@ -54,6 +67,21 @@ class SlamkitPoller:
             if resp.get("request_id") == self._rid:
                 return resp.get("result")
 
+    def _remember_pose(self):
+        """Position bei guter Lokalisierung (>= 50) merken: bei Bewegung > 5 cm, sonst alle 60 s."""
+        p, q = self.pose, self.quality
+        if not self.pose_file or not p or not isinstance(q, (int, float)) or q < 50:
+            return
+        last, t = self._saved
+        moved = last is None or math.hypot(p["x"] - last["x"], p["y"] - last["y"]) > 0.05
+        if not moved and time.time() - t < 60:
+            return
+        try:
+            write_json(self.pose_file, dict(p, quality=q, time=time.strftime("%Y-%m-%d %H:%M:%S")))
+            self._saved = (p, time.time())
+        except OSError:
+            pass
+
     def _run(self):
         while True:
             t0 = time.time()
@@ -70,6 +98,7 @@ class SlamkitPoller:
                     self.pose = {"x": r.get("x", 0.0), "y": r.get("y", 0.0), "yaw": r.get("yaw", 0.0)}
                     self.quality = q if isinstance(q, (int, float)) else None
                     self.last_ok = time.time()
+                self._remember_pose()
             except Exception as e:  # noqa: BLE001 – jede Störung heißt: offline, später neu verbinden
                 with self.lock:
                     self.error = f"{type(e).__name__}: {e}"
@@ -174,13 +203,49 @@ def fetch_map(host, port):
                                   "kind": 0, "partially": False, "type": 0})
         if not isinstance(m, dict) or m.get("code") != 1:
             raise RuntimeError(f"getmapdata: {m}")
-    return {k: m[k] for k in ("dimension_x", "dimension_y", "real_x", "real_y", "resolution", "map_data")}
+        docks = r.call("gethomedocks")             # Ladestation(en), z. B. in SlamkitStudio gesetzt
+        lines = {u: r.call("getlines", {"usage": u}) for u in ("virtual_wall", "virtual_track")}
+        pois = r.call("getpois")
+    out = {k: m[k] for k in ("dimension_x", "dimension_y", "real_x", "real_y", "resolution", "map_data")}
+    out["home_docks"] = docks if isinstance(docks, list) else []
+    for key, u in (("walls", "virtual_wall"), ("tracks", "virtual_track")):
+        x = lines[u]
+        out[key] = x.get("lines", "") if isinstance(x, dict) and x.get("code") == 1 else ""
+    out["pois"] = (pois.get("payload") or {}) if isinstance(pois, dict) and pois.get("code") == 1 else {}
+    return out
 
 
-def send_map(host, port, m, loc_x, loc_y, wait_s=60):
-    """Karte ins Slamkit laden (ÜBERSCHREIBT dessen Karte) und an (loc_x, loc_y) relokalisieren.
-    Ablauf wie stcm_upload.py: setmapandpose → setlocalization → recoverlocalization →
-    auf Qualität ≥ 50 warten."""
+def restore_lines(r, m, log):
+    """Virtuelle Wände/Spuren der Karte wiederherstellen (ersetzt die im Slamkit). Alte gesicherte
+    Karten ohne diese Angaben lassen die Linien im Slamkit unverändert."""
+    for key, u in (("walls", "virtual_wall"), ("tracks", "virtual_track")):
+        if key not in m:
+            continue
+        log.append(f"clearlines {u}: {r.call('clearlines', {'usage': u})}")
+        if m[key]:
+            log.append(f"addlines {u}: {r.call('addlines', {'usage': u, 'lines': m[key]})}")
+
+
+def restore_home_docks(r, docks, log):
+    """Ladestationen wieder eintragen – setmapandpose überträgt nur das Raster. Nur ergänzen, was fehlt
+    (gleiche Position ± 5 cm), nichts löschen."""
+    have = r.call("gethomedocks")
+    have = have if isinstance(have, list) else []
+    for d in docks:
+        p = d.get("pose", {})
+        if any(abs(h.get("pose", {}).get("x", 1e9) - p.get("x", 0)) < 0.05 and
+               abs(h.get("pose", {}).get("y", 1e9) - p.get("y", 0)) < 0.05 for h in have):
+            log.append(f"Ladestation bei ({p.get('x')}, {p.get('y')}) schon vorhanden")
+            continue
+        log.append(f"addhomedock ({p.get('x')}, {p.get('y')}): {r.call('addhomedock', d)}")
+    log.append(f"gethomedocks: {len(r.call('gethomedocks') or [])} Station(en)")
+
+
+def send_map(host, port, m, loc_x, loc_y, wait_s=60, yaw=0.0, search=2.0):
+    """Karte ins Slamkit laden (ÜBERSCHREIBT dessen Karte) und an (loc_x, loc_y, yaw) relokalisieren.
+    setmapandpose setzt die Position gleich dorthin (sonst steht der Roboter auf (0, 0) und
+    recoverlocalization mit Fläche 0 holt ihn nicht weg); recoverlocalization sucht dann in einem
+    Quadrat von `search` m um diesen Punkt. Danach auf Qualität ≥ 50 warten."""
     log = []
     with RpcSession(host, port, timeout=30) as r:
         res = r.call("setmapandpose", [
@@ -188,13 +253,18 @@ def send_map(host, port, m, loc_x, loc_y, wait_s=60):
                                 "map_data": m["map_data"], "real_x": m["real_x"], "real_y": m["real_y"],
                                 "resolution": m["resolution"], "timestamp": 0, "type": 0},
              "partially": False, "type": 0},
-            {"pitch": 0, "roll": 0, "x": 0, "y": 0, "yaw": 0, "z": 0}])
+            {"pitch": 0, "roll": 0, "x": loc_x, "y": loc_y, "yaw": yaw, "z": 0}])
         log.append(f"setmapandpose: {res}")
         if not isinstance(res, dict) or res.get("code") != 1:
             raise RuntimeError("; ".join(log))
+        if m.get("home_docks"):
+            restore_home_docks(r, m["home_docks"], log)
+        restore_lines(r, m, log)
+        if "pois" in m:                                # POIs (Mähplaner-Eigenschaften) – ersetzt alle
+            log.append(f"setpois ({len(m['pois'])}): {r.call('setpois', {'payload': m['pois']})}")
         log.append(f"setlocalization: {r.call('setlocalization', {'value': True})}")
         time.sleep(3)
-        log.append(f"recoverlocalization: {r.call('recoverlocalization', {'area': {'height': 0, 'width': 0, 'x': loc_x, 'y': loc_y}, 'options': None})}")
+        log.append(f"recoverlocalization: {r.call('recoverlocalization', {'area': {'height': search, 'width': search, 'x': loc_x - search / 2, 'y': loc_y - search / 2}, 'options': None})}")
         quality = None
         for _ in range(int(wait_s)):
             quality = r.call("getlocalizationquality")
@@ -203,3 +273,19 @@ def send_map(host, port, m, loc_x, loc_y, wait_s=60):
             time.sleep(1)
         log.append(f"Lokalisierungsqualität: {quality}")
     return {"quality": quality, "log": log}
+
+
+def clear_map(host, port):
+    """Karte im Slamkit löschen und wieder kartieren lassen (setlocalization false = Karte wird
+    weitergebaut, true = nur lokalisieren – so steht es nach setmapandpose)."""
+    log = []
+    with RpcSession(host, port) as r:
+        res = r.call("clearmap")
+        if not isinstance(res, dict) or res.get("code") != 1:
+            log.append(f"clearmap ohne Argumente: {res}")
+            res = r.call("clearmap", {"kind": 0})
+        log.append(f"clearmap: {res}")
+        if not isinstance(res, dict) or res.get("code") != 1:
+            raise RuntimeError("; ".join(log))
+        log.append(f"setlocalization false: {r.call('setlocalization', {'value': False})}")
+    return {"ok": True, "log": log}

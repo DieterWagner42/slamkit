@@ -1,0 +1,17 @@
+[Unit]
+Description=slamware_ros_bridge (+ Neustart von slamwared, sonst geht nichts)
+Requires=ros-master.service
+After=ros-master.service slamwared.service
+
+[Service]
+User=orangepi
+ExecStartPre=/bin/bash -c 'source /opt/ros/noetic/setup.bash; for i in $$(seq 60); do rostopic list >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
+ExecStart=/bin/bash -c 'source /opt/ros/noetic/setup.bash && source $$HOME/slamware_ros_bridge/devel/setup.bash && exec roslaunch slamware_ros_bridge slamware_ros_bridge.launch'
+# slamwared läuft beim Booten zu früh an (Slamkit-USB noch nicht da) und stürzt ab. Wenn die Bridge
+# läuft, slamwared neu starten (als root, "+"). --no-block: nicht auf das Ende des Neustarts warten.
+ExecStartPost=+/bin/bash -c 'sleep 5; systemctl reset-failed slamwared; systemctl restart --no-block slamwared'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

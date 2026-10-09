@@ -1,0 +1,15 @@
+[Unit]
+Description=Zuletzt benutzte Karte ins Slamkit laden und relokalisieren
+# Läuft nach jedem (Neu-)Start der Bridge, denn die startet slamwared neu und das Slamkit ist dann leer.
+After=slamware-bridge.service
+PartOf=slamware-bridge.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=orangepi
+ExecStart=/usr/bin/python3 /home/orangepi/slamkit/pathplanner/slamkit_autoload.py
+TimeoutStartSec=6min
+
+[Install]
+WantedBy=slamware-bridge.service

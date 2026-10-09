@@ -41,7 +41,7 @@
       <div class="row"><label>Station</label><span class="small">Ausfahrrichtung</span>
         <input id="dockYaw" type="number" step="5" title="Richtung, in die der Roboter die Station verlässt (0° = +x)"><span class="unit">°</span></div>
       <div class="row small">Station verschieben: das orange Quadrat auf der Karte ziehen. Drehen: den Kreis an der Pfeilspitze ziehen.</div>
-      <div class="row btns"><button id="btnDockHere" disabled title="Roboter steht in der Station → seine Slamkit-Position wird zum Ursprung">Station = Roboterposition</button>
+      <div class="row btns"><button id="btnDockHere" disabled title="Roboter steht in der Station → seine Slamkit-Position wird zum Ursprung">Station = Roboterposition</button><button id="btnDockHome" title="Ladestation (HomeDock) aus dem Slamkit übernehmen, z. B. in SlamkitStudio gesetzt">Station = HomeDock</button>
         <span id="dockMapInfo" class="small"></span></div>
       <div id="selBox" hidden>
         <div class="row"><label>Name</label><input id="selName"></div>
@@ -90,6 +90,17 @@
         <div class="row"><label>Name</label><input id="meName"></div>
         <div class="row btns"><button id="btnMeUndo" title="Strg+Z">Rückgängig</button><button id="btnMeSave">Speichern</button><button id="btnMeClose">Beenden</button></div>
       </div>
+      <div class="row small" id="mapCurrent"></div>
+      <div class="row btns">
+        <button id="btnLinesPush" title="Flächen als virtuelle Wände, Wege als virtuelle Spuren ins Slamkit schreiben (ersetzt die dortigen)">Upload Slamkit</button>
+        <button id="btnLinesPull" title="Virtuelle Wände/Spuren aus dem Slamkit als Flächen/Wege übernehmen (z. B. in SlamkitStudio gezeichnet)">Download Slamkit</button>
+      </div>
+      <div class="row btns">
+        <button id="btnLinesPullMap" title="Flächen/Wege aus der gewählten gesicherten Karte übernehmen">Flächen ← gewählte Karte</button>
+        <button id="btnStcm" title="Karte aus SlamkitStudio (.stcm) mit Ladestation, Wänden und Spuren übernehmen">STCM importieren …</button>
+        <input type="file" id="stcmFile" accept=".stcm" hidden>
+      </div>
+      <div class="row btns"><button id="btnMapClear" class="danger" title="Karte im Slamkit löschen und neu kartieren">Neue Karte beginnen …</button></div>
       <div class="row btns"><button id="btnMapSend" class="danger" title="Überschreibt die Karte im Slamkit und lokalisiert den Roboter neu">Zum Slamkit senden …</button></div>
       <div class="row small" id="mapInfo">Die Karte liegt über die eingemessene Station unter Flächen und Wegen.</div>
     </section>

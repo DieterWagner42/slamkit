@@ -1203,6 +1203,11 @@ async function loadSlamMap(quiet) {
 }
 async function refreshMapList() {
   try {
+    const c = await api('GET', '/api/slamkit/current');
+    $('mapCurrent').textContent = c.name ? `Im Slamkit: „${c.name}“ – wird beim Start automatisch geladen`
+      : 'Im Slamkit: neue, noch nicht gesicherte Karte – beim Start wird nichts geladen';
+  } catch { /* Server alt */ }
+  try {
     const list = await api('GET', '/api/slamkit/maps');
     $('mapList').innerHTML = list.length ? list.map(m => `<option value="${esc(m.name)}">${esc(m.name)} (${esc(m.modified)})</option>`).join('')
       : '<option value="">– noch keine –</option>';
@@ -1224,8 +1229,8 @@ $('btnMapSend').onclick = () => busy($('btnMapSend'), async () => {
   if (!confirm(`Karte „${name}“ ins Slamkit laden?\n\nDie aktuelle Karte im Slamkit wird ÜBERSCHRIEBEN. Danach lokalisiert `
     + `sich der Roboter neu – er sollte dafür in der Station stehen` + (d ? '.' : ' (Station ist nicht eingemessen, es wird (0, 0) angenommen).'))) return;
   toast('Karte wird gesendet, Roboter lokalisiert sich … (bis 1 Minute)', false, 60000);
-  const r = await api('POST', '/api/slamkit/map/send', { name, x: d ? d.x : 0, y: d ? d.y : 0 });
-  toast(`Karte gesendet. Lokalisierungsqualität: ${r.quality}`, !(r.quality >= 50), 8000);
+  const r = await api('POST', '/api/slamkit/map/send', { name, x: d ? d.x : 0, y: d ? d.y : 0, yaw: d ? d.yaw || 0 : 0 });
+  toast(`Karte gesendet. Lokalisierungsqualität: ${r.quality}`, !(r.quality >= 50), 8000); refreshMapList();
   loadSlamMap(true);
 });
 // ── Karte von Hand bearbeiten ───────────────────────────────────────────────
@@ -1335,6 +1340,53 @@ async function meSave() {
   toast(`Karte „${name}“ gespeichert`);
 }
 $('btnMapEdit').onclick = () => busy($('btnMapEdit'), meOpen);
+// ── Flächen ↔ virtuelle Wände/Spuren im Slamkit ─────────────────────────────
+async function linesPull(source) {
+  const r = await api('POST', '/api/slamkit/lines/pull', { project: S.project, source: source || null });
+  const p = r.report, gone = [...p.areas_removed, ...p.transits_removed];
+  if (gone.length && !confirm(`Diese Elemente gibt es dort nicht mehr und werden entfernt:\n${gone.join(', ')}\n\nÜbernehmen?`)) return;
+  snapshot();
+  S.project = r.project; S.sel = null;
+  changed(); autoReplan();
+  toast(`Übernommen: ${p.areas_kept + p.areas_new} Flächen (${p.areas_new} neu, ${p.holes} Sperrzonen), `
+    + `${p.transits_kept + p.transits_new} Wege (${p.transits_new} neu)` + (p.settings ? ', Einstellungen und Zeitplan' : '') + (r.warnings.length ? ' · ' + r.warnings.join(' · ') : '')
+    + ' – Strg+Z macht es rückgängig', !!r.warnings.length, 8000);
+}
+$('btnLinesPull').onclick = () => busy($('btnLinesPull'), () => linesPull(null));
+$('btnLinesPullMap').onclick = () => busy($('btnLinesPullMap'), () => {
+  const name = $('mapList').value;
+  if (!name) return toast('Keine gesicherte Karte ausgewählt', true);
+  return linesPull(name);
+});
+$('btnLinesPush').onclick = () => busy($('btnLinesPush'), async () => {
+  const P = S.project;
+  if (!P.dock_in_map && !confirm('Station ist nicht eingemessen – Kartenursprung (0, 0) als Station annehmen?')) return;
+  if (!confirm(`${P.areas.length} Flächen und ${P.transits.length} Wege als virtuelle Wände/Spuren ins Slamkit schreiben?\n\n`
+    + 'Alle dortigen virtuellen Wände und Spuren werden ERSETZT. In SlamkitStudio Gezeichnetes vorher mit „Download Slamkit“ übernehmen.')) return;
+  const r = await api('POST', '/api/slamkit/lines/push', { project: P });
+  toast(`Ins Slamkit geschrieben: ${r.walls} Wandstücke, ${r.tracks} Spurstücke, ${r.pois} POIs (Namen, Einstellungen, Zeitplan)` + (r.map ? ` (auch in Karte „${r.map}“)` : ''));
+});
+$('btnStcm').onclick = () => $('stcmFile').click();
+$('stcmFile').addEventListener('change', () => busy($('btnStcm'), async () => {
+  const f = $('stcmFile').files[0]; $('stcmFile').value = '';
+  if (!f) return;
+  const buf = new Uint8Array(await f.arrayBuffer());
+  let bin = ''; for (let k = 0; k < buf.length; k += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(k, k + 0x8000));
+  const name = f.name.replace(/\.stcm$/i, '').replace(/[^\w\- äöüÄÖÜß.]/g, ' ').trim() || 'Studio-Karte';
+  if ([...$('mapList').options].some(o => o.value === name) && !confirm(`Karte „${name}“ gibt es schon. Überschreiben?`)) return;
+  const r = await api('POST', '/api/stcm/import', { name, filename: f.name, data: btoa(bin) });
+  await refreshMapList(); $('mapList').value = name;
+  toast(`STCM übernommen: „${name}“ ${r.size_m[0]} × ${r.size_m[1]} m, ${r.docks} Ladestation(en), ${r.walls} Wand-, ${r.tracks} Spurstücke, ${r.pois} POIs`
+    + (r.warnings.length ? ' · ' + r.warnings.join(' · ') : '') + '. Flächen daraus: „Flächen ← gewählte Karte“.', !!r.warnings.length, 9000);
+}));
+
+$('btnMapClear').onclick = () => busy($('btnMapClear'), async () => {
+  if (!confirm('Karte im Slamkit LÖSCHEN und neu kartieren?\n\nDie aktuelle Karte im Slamkit geht verloren (gesicherte Karten im '
+    + 'Planer bleiben). Danach den Roboter die Fläche abfahren lassen und die neue Karte mit „Karte sichern“ speichern.')) return;
+  await api('POST', '/api/slamkit/map/clear');
+  toast('Karte gelöscht – das Slamkit kartiert neu. Danach „Karte sichern“.', false, 6000);
+  refreshMapList(); loadSlamMap(true);
+});
 $('btnMeUndo').onclick = meUndo;
 $('btnMeSave').onclick = () => busy($('btnMeSave'), meSave);
 $('btnMeClose').onclick = () => meClose();
@@ -1355,11 +1407,11 @@ function drawRobot() {
   const sk = S.sk;
   if (!sk || !sk.online || !sk.pose) return;
   const [x, y] = mapToPlan(sk.pose), [sx, sy] = W2S(x, y);
-  const r = Math.max(9, 0.25 * S.view.scale), calibrated = !!S.project.dock_in_map;
+  const r = Math.min(40, Math.max(5, 0.12 * S.view.scale)), calibrated = !!S.project.dock_in_map;
   ctx.save(); ctx.translate(sx, sy); ctx.rotate(-sk.pose.yaw);
   ctx.beginPath(); ctx.moveTo(r * 1.5, 0); ctx.lineTo(-r, r); ctx.lineTo(-r * 0.5, 0); ctx.lineTo(-r, -r); ctx.closePath();
   ctx.fillStyle = calibrated ? '#1565c0' : 'rgba(21,101,192,.35)'; ctx.fill();
-  ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; if (!calibrated) ctx.setLineDash([3, 3]); ctx.stroke();
+  ctx.lineWidth = 1.5; ctx.strokeStyle = '#fff'; if (!calibrated) ctx.setLineDash([3, 3]); ctx.stroke();
   ctx.restore(); ctx.setLineDash([]);
   ctx.fillStyle = '#1565c0'; ctx.font = '600 11px system-ui';
   ctx.fillText(calibrated ? 'Roboter' : 'Roboter (Station nicht eingemessen)', sx + r + 6, sy - r);
@@ -1392,6 +1444,18 @@ $('btnDockHere').onclick = () => {
   changed(); pollSlamkit();
   toast('Station eingemessen: Roboterposition ist jetzt der Ursprung.');
 };
+
+$('btnDockHome').onclick = () => busy($('btnDockHome'), async () => {
+  const docks = await api('GET', '/api/slamkit/homedocks');
+  if (!docks.length) return toast('Im Slamkit ist keine Ladestation (HomeDock) eingetragen', true);
+  const p = docks[0].pose;
+  if (S.project.dock_in_map && !confirm(`Station auf den HomeDock (${p.x.toFixed(2)}, ${p.y.toFixed(2)}) setzen? Flächen und Wege `
+    + 'bleiben relativ zur Station, ihre Lage auf der Slamware-Karte ändert sich dadurch.')) return;
+  snapshot();
+  S.project.dock_in_map = { x: +p.x.toFixed(3), y: +p.y.toFixed(3), yaw: +(p.yaw || 0).toFixed(4) };
+  changed(); pollSlamkit();
+  toast('Station = HomeDock aus dem Slamkit' + (docks.length > 1 ? ` (erste von ${docks.length})` : ''));
+});
 
 // ── Neue Programmversion erkennen ───────────────────────────────────────────
 let codeVersion = null;

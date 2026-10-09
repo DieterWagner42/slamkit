@@ -1,0 +1,14 @@
+[Unit]
+Description=Mähroboter: mower_base_node (Teensy, /odom) + teleop_node (Sony-Controller)
+Requires=ros-master.service
+After=ros-master.service slamware-bridge.service
+
+[Service]
+User=orangepi
+ExecStartPre=/bin/bash -c 'source /opt/ros/noetic/setup.bash; for i in $$(seq 60); do rostopic list >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
+ExecStart=/bin/bash -c 'source /opt/ros/noetic/setup.bash && source $$HOME/mower_ws/devel/setup.bash && exec roslaunch mower mower_base.launch'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

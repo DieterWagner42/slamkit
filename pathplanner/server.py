@@ -24,7 +24,7 @@ sys.path.insert(0, HERE)
 from planner import DEFAULTS, best_order, plan_variants, split_area  # noqa: E402
 from returns import build_return_graph, longest_return, return_path, robot_graph  # noqa: E402
 from robotlink import RobotLink             # noqa: E402
-from slamkit import SlamkitPoller, fetch_map, rle_decode, rle_encode, send_map  # noqa: E402
+from slamkit import SlamkitPoller, clear_map, fetch_map, rle_decode, rle_encode, send_map, write_json  # noqa: E402
 
 # Slamkit (Slamware-RPC): auf dem Orange Pi lokal; am PC z. B. SLAMKIT_HOST=192.168.178.182
 SLAMKIT = SlamkitPoller(os.environ.get("SLAMKIT_HOST", "127.0.0.1"),
@@ -46,6 +46,30 @@ def code_version():
 
 
 MAPS = os.path.join(PROJECTS, "maps")    # gesicherte Slamkit-Karten (wie Projekte: nicht im Deploy)
+
+
+CURRENT_MAP = os.path.join(MAPS, ".current.json")   # Karte, die gerade im Slamkit ist (Autostart lädt sie)
+SLAMKIT.pose_file = os.path.join(MAPS, ".lastpose.json")
+
+
+def update_current_lines(walls, tracks, pois=None):
+    """Wände/Spuren auch in der Karte ablegen, die der Autostart lädt – sonst stellt der nächste
+    Start den alten Stand wieder her."""
+    if not os.path.exists(CURRENT_MAP):
+        return None
+    name = json.load(open(CURRENT_MAP, encoding="utf-8")).get("name")
+    if not name or not os.path.exists(map_path(name)):
+        return None
+    m = json.load(open(map_path(name), encoding="utf-8"))
+    m["walls"], m["tracks"] = walls, tracks
+    if pois is not None:
+        m["pois"] = pois
+    write_json(map_path(name), m)
+    return name
+
+
+def set_current_map(name):
+    write_json(CURRENT_MAP, {"name": name, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
 
 
 def map_path(name):
@@ -106,7 +130,74 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/slamkit/maps" and method == "GET":         # gesicherte Karten
             os.makedirs(MAPS, exist_ok=True)
             return [{"name": f[:-5], "modified": time.strftime("%d.%m.%Y %H:%M", time.localtime(
-                os.path.getmtime(os.path.join(MAPS, f))))} for f in sorted(os.listdir(MAPS)) if f.endswith(".json")]
+                os.path.getmtime(os.path.join(MAPS, f))))} for f in sorted(os.listdir(MAPS))
+                if f.endswith(".json") and not f.startswith(".")]
+        if path == "/api/slamkit/current" and method == "GET":      # Karte im Slamkit + gemerkte Position
+            cur = json.load(open(CURRENT_MAP, encoding="utf-8")) if os.path.exists(CURRENT_MAP) else {"name": None}
+            pose = SLAMKIT.pose_file
+            cur["last_pose"] = json.load(open(pose, encoding="utf-8")) if os.path.exists(pose) else None
+            return cur
+        if path == "/api/slamkit/lines/pull" and method == "POST":  # Wände/Spuren → Flächen/Wege
+            import mapsync
+            from slamkit import RpcSession
+            b = self.body()
+            proj, src = b["project"], b.get("source")
+            if src:                                                 # aus gesicherter Karte
+                m = json.load(open(map_path(src), encoding="utf-8"))
+                if "walls" not in m:
+                    raise ValueError(f"Karte „{src}“ enthält keine Wände/Spuren (vor dieser Funktion gesichert)")
+                walls, tracks, pois, docks = m["walls"], m["tracks"], m.get("pois") or {}, m.get("home_docks") or []
+            else:                                                   # live aus dem Slamkit
+                with RpcSession(SLAMKIT.host, SLAMKIT.port) as r:
+                    walls, tracks = mapsync.read_lines(r, mapsync.WALL), mapsync.read_lines(r, mapsync.TRACK)
+                    pois = (r.call("getpois") or {}).get("payload") or {}
+                    docks = r.call("gethomedocks") or []
+                update_current_lines(walls, tracks, pois)
+            pm = mapsync.read_mower_pois(pois)
+            # Station: aus dem Projekt, sonst aus dem Mähplaner-POI, sonst HomeDock, sonst Kartenursprung
+            d = proj.get("dock_in_map") or pm["project_pose"] or (docks[0]["pose"] if docks else None)                 or {"x": 0, "y": 0, "yaw": 0}
+            d = {"x": d["x"], "y": d["y"], "yaw": d.get("yaw", 0)}
+            areas, transits, warn = mapsync.shapes_from_lines(walls, tracks, d["x"], d["y"])
+            new, rep = mapsync.apply_pois(proj, areas, transits, pm, d["x"], d["y"])
+            new["dock_in_map"] = d
+            return {"project": new, "report": rep, "warnings": warn}
+        if path == "/api/slamkit/lines/push" and method == "POST":  # Flächen/Wege → Wände/Spuren (ersetzt!)
+            import mapsync
+            from slamkit import RpcSession
+            proj = self.body()["project"]
+            walls, tracks, nw, nt = mapsync.lines_from_project(proj)
+            with RpcSession(SLAMKIT.host, SLAMKIT.port) as r:
+                mapsync.write_lines(r, mapsync.WALL, walls)
+                mapsync.write_lines(r, mapsync.TRACK, tracks)
+                pois = mapsync.pois_from_project(proj, (r.call("getpois") or {}).get("payload") or {})
+                res = r.call("setpois", {"payload": pois})
+                if not isinstance(res, dict) or res.get("code") != 1:
+                    raise RuntimeError(f"setpois: {res}")
+            cur = update_current_lines(walls, tracks, pois)
+            ours = sum(1 for p in pois.values() if p["metadata"].get("group") == mapsync.GROUP)
+            return {"ok": True, "walls": nw, "tracks": nt, "pois": ours, "map": cur}
+        if path == "/api/stcm/import" and method == "POST":         # SlamkitStudio-Karte übernehmen
+            import base64
+            import mapsync
+            b = self.body()
+            p = map_path(b["name"])
+            m, warn = mapsync.parse_stcm(base64.b64decode(b["data"]))
+            m["saved"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            m["imported_from"] = b.get("filename")
+            os.makedirs(MAPS, exist_ok=True)
+            json.dump(m, open(p, "w", encoding="utf-8"))
+            return {"ok": True, "name": b["name"], "warnings": warn, "docks": len(m["home_docks"]),
+                    "walls": len(mapsync.segs_from_b64(m["walls"])), "tracks": len(mapsync.segs_from_b64(m["tracks"])), "pois": len(m["pois"]),
+                    "size_m": [round(m["dimension_x"] * m["resolution"], 2), round(m["dimension_y"] * m["resolution"], 2)]}
+        if path == "/api/slamkit/homedocks" and method == "GET":    # Ladestationen im Slamkit (nur lesen)
+            from slamkit import RpcSession
+            with RpcSession(SLAMKIT.host, SLAMKIT.port) as r:
+                d = r.call("gethomedocks")
+            return d if isinstance(d, list) else []
+        if path == "/api/slamkit/map/clear" and method == "POST":   # Karte im Slamkit löschen, neu kartieren
+            r = clear_map(SLAMKIT.host, SLAMKIT.port)
+            set_current_map(None)
+            return r
         if path == "/api/slamkit/map/save" and method == "POST":    # Karte vom Slamkit sichern
             name = self.body()["name"]
             p = map_path(name)
@@ -114,6 +205,7 @@ class Handler(BaseHTTPRequestHandler):
             m["saved"] = time.strftime("%Y-%m-%d %H:%M:%S")
             os.makedirs(MAPS, exist_ok=True)
             json.dump(m, open(p, "w", encoding="utf-8"))
+            set_current_map(name)                                   # das ist jetzt die Karte im Slamkit
             return {"ok": True, "name": name, "size_m": [round(m["dimension_x"] * m["resolution"], 2),
                                                          round(m["dimension_y"] * m["resolution"], 2)]}
         if path.startswith("/api/slamkit/maps/"):                   # einzelne gesicherte Karte
@@ -138,7 +230,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/slamkit/map/send" and method == "POST":    # Karte ins Slamkit laden (überschreibt!)
             b = self.body()
             m = json.load(open(map_path(b["name"]), encoding="utf-8"))
-            return send_map(SLAMKIT.host, SLAMKIT.port, m, float(b.get("x", 0)), float(b.get("y", 0)))
+            r = send_map(SLAMKIT.host, SLAMKIT.port, m, float(b.get("x", 0)), float(b.get("y", 0)),
+                         yaw=float(b.get("yaw", 0)))
+            set_current_map(b["name"])
+            return r
         if path == "/api/version" and method == "GET":
             return {"version": code_version()}
         if path == "/api/defaults" and method == "GET":
