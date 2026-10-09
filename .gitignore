@@ -19,3 +19,5 @@ SlamkitMower/
 
 # RoboStudio-Exporte (Slamkit-Konfiguration)
 robo.cube_*
+config.c
+config.c.bin
